@@ -2,4 +2,10 @@ Beacon
 
 Copyright 2026 GavinBombay and Beacon contributors.
 
-This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+Licensed under the Apache License, Version 2.0. See LICENSE for the full text.
+
+The Beacon mark, hero image and documentation captures are included as
+repository assets. Third-party Rust dependencies retain their respective
+licenses; see Cargo.lock and the dependency packages for attribution and
+license information. No separately bundled font files were identified in
+the reviewed Beacon repository.

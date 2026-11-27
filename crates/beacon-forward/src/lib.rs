@@ -1,4 +1,4 @@
-//! beacon-forward — TCP/UDP game forwarding lanes for Beacon v0.2.
+//! beacon-forward - TCP/UDP game forwarding lanes for Beacon v0.2.
 //!
 //! Each forward is a named lane: a public listener port on Beacon,
 //! forwarded byte-for-byte to a target host:port. Lanes are managed
@@ -51,7 +51,7 @@ pub enum ForwardMode {
     /// Live passthrough forwarding.
     #[default]
     Live,
-    /// Modelled only — listener binds but traffic is refused.
+    /// Modelled only - listener binds but traffic is refused.
     /// Matches the Explorer sandbox protocol ("sandbox forwards stay
     /// model_only until an owner migrate").
     ModelOnly,
@@ -159,7 +159,7 @@ impl ForwardManager {
     }
 
     /// Reconcile desired forwards against running lanes:
-    /// add new, swap changed, remove stale — no process restart.
+    /// add new, swap changed, remove stale - no process restart.
     pub async fn apply(self: &Arc<Self>, desired: Vec<GameForward>) -> ApplyOutcome {
         let _guard = self.reconciliation.lock().await;
         self.apply_inner(desired).await

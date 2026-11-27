@@ -3,49 +3,15 @@ use anyhow::Result;
 use beacon_admin::get_ui_html;
 use beacon_admin::{create_routes, AdminState, AuthManager};
 use beacon_brain::Brain;
-use beacon_core::{BeaconConfig, DomainConfig, Site};
+use beacon_core::{BeaconConfig, DomainConfig, Site, SsoConfig};
 use beacon_dns::provider;
 #[cfg(feature = "game_forward")]
 use beacon_forward::ForwardManager;
-use beacon_http::Router;
+use beacon_http::{serve_https, Router};
 use beacon_store::Store;
 use beacon_tls::TlsManager;
 use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 use std::sync::Arc;
-
-/// Serve the existing Axum application over the maintained rustls transport.
-async fn serve_https(
-    listener: tokio::net::TcpListener,
-    acceptor: tokio_rustls::TlsAcceptor,
-    app: axum::Router,
-) -> Result<()> {
-    loop {
-        let (stream, peer) = listener.accept().await?;
-        let acceptor = acceptor.clone();
-        let service = hyper_util::service::TowerToHyperService::new(
-            app.clone()
-                .layer(axum::Extension(axum::extract::ConnectInfo(peer)))
-                .layer(axum::Extension(beacon_http::TlsTransport)),
-        );
-        tokio::spawn(async move {
-            let Ok(Ok(stream)) =
-                tokio::time::timeout(std::time::Duration::from_secs(10), acceptor.accept(stream))
-                    .await
-            else {
-                tracing::debug!("TLS handshake failed or timed out");
-                return;
-            };
-            let io = hyper_util::rt::TokioIo::new(stream);
-            if hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new())
-                .serve_connection_with_upgrades(io, service)
-                .await
-                .is_err()
-            {
-                tracing::debug!("HTTPS connection ended with an error");
-            }
-        });
-    }
-}
 
 /// SNI cert resolver backed by TlsManager (hot certs) with file-cert fallback.
 struct HotSniResolver {
@@ -120,7 +86,10 @@ async fn main() -> Result<()> {
 
     let brain = Arc::new(Brain::new(config.brain.clone()));
     let dns = provider(config.dns.clone())?;
-    let http_router = Arc::new(Router::new(config.proxy.clone()));
+    let auth = Arc::new(AuthManager::new(config.auth.clone()));
+    let http_router = Arc::new(
+        Router::new(config.proxy.clone()).with_sso(config.sso.clone(), Arc::clone(&auth))?,
+    );
     #[cfg(feature = "game_forward")]
     let forwards = ForwardManager::new_shared();
 
@@ -147,7 +116,6 @@ async fn main() -> Result<()> {
             }
         });
     }
-    let auth = Arc::new(AuthManager::new(config.auth.clone()));
     let tls = Arc::new(TlsManager::new());
 
     let sites = store.list_sites().await.unwrap_or_default();
@@ -210,6 +178,7 @@ async fn main() -> Result<()> {
 
     let admin_addr =
         std::net::SocketAddr::new(config.server.admin_host.parse()?, config.server.admin_port);
+    let admin_app = restrict_admin_host(admin_app, admin_addr.ip());
     let public_addr: std::net::SocketAddr =
         format!("{}:{}", config.server.host, config.server.http_port).parse()?;
     let https_addr: std::net::SocketAddr =
@@ -234,7 +203,7 @@ async fn main() -> Result<()> {
     };
 
     if config.tls.enabled {
-        let domains = collect_edge_domains(&sites, &config.domains);
+        let domains = collect_edge_domains(&sites, &config.domains, &config.sso);
         tls.ensure_edge_certificate(&config.tls, &config.dns, &domains)
             .await?;
 
@@ -251,7 +220,13 @@ async fn main() -> Result<()> {
         server_cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_cfg));
         let https_listener = tokio::net::TcpListener::bind(https_addr).await?;
-        let https_srv = serve_https(https_listener, acceptor, public_app);
+        let https_srv = serve_https(
+            https_listener,
+            acceptor,
+            public_app,
+            config.tls.max_concurrent_handshakes,
+            std::time::Duration::from_secs(config.tls.handshake_timeout_seconds),
+        );
 
         let redirect_port = config.server.https_port;
         let redirect_app = axum::Router::new()
@@ -299,7 +274,11 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-fn collect_edge_domains(sites: &[Site], configured_domains: &[DomainConfig]) -> Vec<String> {
+fn collect_edge_domains(
+    sites: &[Site],
+    configured_domains: &[DomainConfig],
+    sso: &SsoConfig,
+) -> Vec<String> {
     use std::collections::BTreeSet;
 
     let mut out = BTreeSet::new();
@@ -319,7 +298,177 @@ fn collect_edge_domains(sites: &[Site], configured_domains: &[DomainConfig]) -> 
         }
     }
 
+    if sso.enabled {
+        out.insert(sso.portal_host.to_ascii_lowercase());
+        out.extend(
+            sso.protected_hosts
+                .iter()
+                .map(|host| host.to_ascii_lowercase()),
+        );
+    }
+
     out.into_iter().collect()
+}
+
+#[test]
+fn tls_domain_collection_includes_sso_portal_and_protected_names() {
+    let configured = [DomainConfig {
+        name: "other.example.com".into(),
+        default_ip: None,
+    }];
+    let mut sso = SsoConfig {
+        enabled: true,
+        portal_host: "auth.example.com".into(),
+        protected_hosts: vec!["*.example.com".into(), "app.example.com".into()],
+        ..Default::default()
+    };
+    assert_eq!(
+        collect_edge_domains(&[], &configured, &sso),
+        [
+            "*.example.com",
+            "app.example.com",
+            "auth.example.com",
+            "other.example.com"
+        ]
+    );
+    sso.enabled = false;
+    assert_eq!(
+        collect_edge_domains(&[], &configured, &sso),
+        ["other.example.com"]
+    );
+}
+
+/// A loopback listener is not a trusted browser origin if its authority is a
+/// non-local DNS name. Apply the policy to the entire management application.
+fn restrict_admin_host(app: axum::Router, bind_ip: std::net::IpAddr) -> axum::Router {
+    if bind_ip.is_loopback() {
+        app.layer(axum::middleware::from_fn(require_loopback_admin_host))
+    } else {
+        app
+    }
+}
+
+async fn require_loopback_admin_host(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if !has_loopback_admin_authority(&req) {
+        return (axum::http::StatusCode::BAD_REQUEST, "Invalid admin Host").into_response();
+    }
+    next.run(req).await
+}
+
+fn has_loopback_admin_authority(req: &axum::extract::Request) -> bool {
+    use axum::http::{header::HOST, uri::Authority};
+    fn is_local(authority: &Authority) -> bool {
+        let host = authority.host();
+        // Authority also permits userinfo and non-numeric ports; Host does not.
+        if authority.as_str().contains('@')
+            || (authority.as_str() != host && authority.port_u16().is_none())
+        {
+            return false;
+        }
+        let ip = host
+            .strip_prefix('[')
+            .and_then(|v| v.strip_suffix(']'))
+            .unwrap_or(host);
+        host.eq_ignore_ascii_case("localhost")
+            || host.eq_ignore_ascii_case("localhost.")
+            || ip
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+    }
+
+    let mut hosts = req.headers().get_all(HOST).iter();
+    let header = hosts.next();
+    if hosts.next().is_some() {
+        return false;
+    }
+    let uri = req.uri().authority();
+    (header.is_some() || uri.is_some())
+        && header.is_none_or(|value| {
+            value
+                .to_str()
+                .ok()
+                .and_then(|v| v.parse::<Authority>().ok())
+                .is_some_and(|v| is_local(&v))
+        })
+        && uri.is_none_or(is_local)
+}
+
+#[tokio::test]
+async fn loopback_admin_host_policy_covers_management_routes() {
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+        routing::get,
+    };
+    use tower::ServiceExt;
+    let api = axum::Router::new()
+        .route("/health", get(|| async { "health" }))
+        .route("/sites", get(|| async { "sites" }));
+    let app = axum::Router::new()
+        .route("/", get(|| async { "ui" }))
+        .nest("/_beacon", api);
+    for (bind, expected_remote) in [
+        ("127.0.0.1", StatusCode::BAD_REQUEST),
+        ("::1", StatusCode::BAD_REQUEST),
+        ("0.0.0.0", StatusCode::OK),
+    ] {
+        let app = restrict_admin_host(app.clone(), bind.parse().unwrap());
+        for path in ["/", "/_beacon/health", "/_beacon/sites"] {
+            for (host, expected) in [
+                ("localhost:8080", StatusCode::OK),
+                ("LOCALHOST.", StatusCode::OK),
+                ("127.0.0.2:8080", StatusCode::OK),
+                ("[::1]:8080", StatusCode::OK),
+                ("example.com", expected_remote),
+            ] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .uri(path)
+                            .header("host", host)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), expected);
+            }
+        }
+    }
+}
+
+#[test]
+fn loopback_admin_authority_requires_unambiguous_local_host() {
+    use axum::{body::Body, http::Request};
+    let duplicate = Request::builder()
+        .uri("/")
+        .header("host", "localhost")
+        .header("host", "localhost")
+        .body(Body::empty())
+        .unwrap();
+    assert!(!has_loopback_admin_authority(&duplicate));
+    for (uri, host, expected) in [
+        ("/", None, false),
+        ("/", Some("localhost:invalid"), false),
+        ("/", Some("localhost.example.com"), false),
+        ("/", Some("192.0.2.1"), false),
+        ("http://localhost/", None, true),
+        ("http://example.com/", None, false),
+    ] {
+        let mut req = Request::builder().uri(uri);
+        if let Some(host) = host {
+            req = req.header("host", host);
+        }
+        assert_eq!(
+            has_loopback_admin_authority(&req.body(Body::empty()).unwrap()),
+            expected
+        );
+    }
 }
 
 fn redirect_to_https(req: axum::extract::Request, https_port: u16) -> axum::response::Response {
@@ -389,6 +538,8 @@ async fn maintained_tls_transport_serves_http1_and_http2() {
         listener,
         tokio_rustls::TlsAcceptor::from(Arc::new(config)),
         app,
+        1,
+        std::time::Duration::from_secs(10),
     ));
     for http2 in [false, true] {
         let builder = reqwest::Client::builder()

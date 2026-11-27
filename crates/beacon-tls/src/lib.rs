@@ -65,11 +65,14 @@ impl AcmeTransport for LegoTransport {
             // Validate before creating files or attempting a process.
             let spec = beacon_core::provider::provider_spec(&dns.provider)?;
             spec.lego_environment(dns)?;
-            tokio::fs::create_dir_all(&tls.acme_work_dir).await?;
+            ensure_private_dir(Path::new(&tls.acme_work_dir)).await?;
             let certs_dir = Path::new(&tls.acme_work_dir).join("certificates");
-            let renew = locate_lego_certificates(&certs_dir, domains)
-                .await?
-                .is_some();
+            ensure_private_dir(&certs_dir).await?;
+            let existing = locate_lego_certificates(&certs_dir, domains).await?;
+            if let Some((_, key)) = &existing {
+                restrict_private_key(key).await?;
+            }
+            let renew = existing.is_some();
             let mut cmd = lego_command(tls, dns, domains, renew)?;
             if tls.acme_staging {
                 cmd.arg("--server")
@@ -203,27 +206,19 @@ impl TlsManager {
         key_pem_path: &str,
         domains: &[String],
     ) -> Result<()> {
+        ensure_parent_dirs(cert_pem_path, key_pem_path).await?;
         let cert_exists = Path::new(cert_pem_path).exists();
         let key_exists = Path::new(key_pem_path).exists();
+        if key_exists {
+            restrict_private_key(Path::new(key_pem_path)).await?;
+        }
         if cert_exists && key_exists {
             let cert_meta = tokio::fs::metadata(cert_pem_path).await?;
             let key_meta = tokio::fs::metadata(key_pem_path).await?;
             if cert_meta.len() > 0 && key_meta.len() > 0 {
-                Self::restrict_private_file_permissions(key_pem_path).await?;
                 return Ok(());
             }
         }
-
-        let cert_dir = Path::new(cert_pem_path)
-            .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| Path::new(".").to_path_buf());
-        let key_dir = Path::new(key_pem_path)
-            .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| Path::new(".").to_path_buf());
-        tokio::fs::create_dir_all(cert_dir).await?;
-        tokio::fs::create_dir_all(key_dir).await?;
 
         let (cert_pem, key_pem) = self.generate_self_signed_pem(domains)?;
         tokio::fs::write(cert_pem_path, cert_pem).await?;
@@ -237,28 +232,15 @@ impl TlsManager {
     }
 
     #[cfg(unix)]
-    async fn restrict_private_file_permissions(path: &str) -> Result<()> {
-        use std::os::unix::fs::PermissionsExt;
-        let mut permissions = tokio::fs::metadata(path).await?.permissions();
-        permissions.set_mode(0o600);
-        tokio::fs::set_permissions(path, permissions).await?;
-        Ok(())
-    }
-
-    #[cfg(not(unix))]
-    async fn restrict_private_file_permissions(_: &str) -> Result<()> {
-        Ok(())
-    }
-
-    #[cfg(unix)]
     async fn write_private_file(path: &str, private_pem: &[u8]) -> Result<()> {
         use std::os::unix::fs::PermissionsExt;
         use tokio::io::AsyncWriteExt;
         let mut options = tokio::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true).mode(0o600);
+        options.write(true).create(true).truncate(false).mode(0o600);
         let mut file = options.open(path).await?;
         file.set_permissions(std::fs::Permissions::from_mode(0o600))
             .await?;
+        file.set_len(0).await?;
         file.write_all(private_pem).await?;
         file.flush().await?;
         Ok(())
@@ -308,6 +290,9 @@ impl TlsManager {
             return Ok(());
         }
 
+        if Path::new(&tls.key_pem_path).exists() {
+            restrict_private_key(Path::new(&tls.key_pem_path)).await?;
+        }
         if pem_files_exist(&tls.cert_pem_path, &tls.key_pem_path).await? {
             return Ok(());
         }
@@ -339,7 +324,11 @@ impl TlsManager {
             ));
         }
 
+        if Path::new(&tls.key_pem_path).exists() {
+            restrict_private_key(Path::new(&tls.key_pem_path)).await?;
+        }
         let (crt, key) = transport.execute(tls, dns, &dedup).await?;
+        restrict_private_key(&key).await?;
 
         ensure_parent_dirs(&tls.cert_pem_path, &tls.key_pem_path).await?;
         tokio::fs::copy(crt, &tls.cert_pem_path).await?;
@@ -357,16 +346,42 @@ impl TlsManager {
 }
 
 async fn ensure_parent_dirs(cert_pem_path: &str, key_pem_path: &str) -> Result<()> {
-    let cert_dir = Path::new(cert_pem_path)
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| Path::new(".").to_path_buf());
-    let key_dir = Path::new(key_pem_path)
-        .parent()
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(|| Path::new(".").to_path_buf());
-    tokio::fs::create_dir_all(cert_dir).await?;
-    tokio::fs::create_dir_all(key_dir).await?;
+    ensure_private_dir(parent_dir(Path::new(key_pem_path))).await?;
+    tokio::fs::create_dir_all(parent_dir(Path::new(cert_pem_path))).await?;
+    Ok(())
+}
+
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+#[cfg(unix)]
+async fn ensure_private_dir(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut builder = tokio::fs::DirBuilder::new();
+    builder.recursive(true).mode(0o700).create(path).await?;
+    tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).await?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+async fn ensure_private_dir(path: &Path) -> Result<()> {
+    tokio::fs::create_dir_all(path).await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn restrict_private_key(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    ensure_private_dir(parent_dir(path)).await?;
+    tokio::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).await?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+async fn restrict_private_key(_: &Path) -> Result<()> {
     Ok(())
 }
 
@@ -476,6 +491,15 @@ mod tests {
                 .unwrap();
             if renewal {
                 tokio::fs::set_permissions(
+                    root.join("installed"),
+                    std::fs::Permissions::from_mode(0o755),
+                )
+                .await
+                .unwrap();
+                tokio::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755))
+                    .await
+                    .unwrap();
+                tokio::fs::set_permissions(
                     &tls.key_pem_path,
                     std::fs::Permissions::from_mode(0o666),
                 )
@@ -495,6 +519,26 @@ mod tests {
             assert_eq!(
                 mode, 0o600,
                 "ACME installation must enforce owner-only mode"
+            );
+            for directory in [&root, &root.join("installed")] {
+                assert_eq!(
+                    tokio::fs::metadata(directory)
+                        .await
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o7777,
+                    0o700
+                );
+            }
+            assert_eq!(
+                tokio::fs::metadata(&fixture.key)
+                    .await
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o7777,
+                0o600
             );
             // Boolean assertion avoids printing generated material on failure.
             assert!(tokio::fs::read(&tls.key_pem_path).await.unwrap() == material);
@@ -760,6 +804,18 @@ mod lifecycle_tests {
             mode, 0o600,
             "generated private file permissions must be owner-only"
         );
+        assert_eq!(
+            tokio::fs::metadata(&root)
+                .await
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o700
+        );
+        tokio::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755))
+            .await
+            .unwrap();
         let mut permissions = tokio::fs::metadata(&path).await.unwrap().permissions();
         permissions.set_mode(0o644);
         tokio::fs::set_permissions(&path, permissions)
@@ -782,6 +838,72 @@ mod lifecycle_tests {
         assert_eq!(
             mode, 0o600,
             "existing private file permissions must be owner-only"
+        );
+        assert_eq!(
+            tokio::fs::metadata(&root)
+                .await
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o700
+        );
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn manually_provisioned_key_and_parent_are_restricted() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("beacon-manual-key-{}", uuid::Uuid::new_v4()));
+        let tls = TlsConfig {
+            auto_self_signed: false,
+            cert_pem_path: root.join("cert.pem").to_string_lossy().into(),
+            key_pem_path: root.join("private.pem").to_string_lossy().into(),
+            ..Default::default()
+        };
+        let manager = TlsManager::new();
+        manager
+            .ensure_pem_files(
+                &tls.cert_pem_path,
+                &tls.key_pem_path,
+                &["example.test".into()],
+            )
+            .await
+            .unwrap();
+        tokio::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755))
+            .await
+            .unwrap();
+        tokio::fs::set_permissions(&tls.key_pem_path, std::fs::Permissions::from_mode(0o644))
+            .await
+            .unwrap();
+        let dns = DnsConfig {
+            provider: String::new(),
+            api_key: String::new(),
+            secret_key: String::new(),
+            default_ip: "192.0.2.1".into(),
+        };
+        manager
+            .ensure_edge_certificate_with_transport(&tls, &dns, &[], &Fail)
+            .await
+            .unwrap();
+        assert_eq!(
+            tokio::fs::metadata(&root)
+                .await
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o700
+        );
+        assert_eq!(
+            tokio::fs::metadata(&tls.key_pem_path)
+                .await
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o600
         );
         tokio::fs::remove_dir_all(root).await.unwrap();
     }

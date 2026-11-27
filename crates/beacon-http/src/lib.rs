@@ -7,7 +7,7 @@ use axum::{
     response::Response,
 };
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use beacon_core::{ProxyConfig, Site};
+use beacon_core::{AuthManager, ProxyConfig, Site, SsoConfig};
 use futures_util::{SinkExt, StreamExt, TryStreamExt};
 use hyper_util::rt::TokioIo;
 use serde::Serialize;
@@ -29,6 +29,11 @@ use tokio_tungstenite::{
     tungstenite::{client::IntoClientRequest, protocol::Role},
     WebSocketStream,
 };
+
+mod https;
+mod sso;
+
+pub use https::serve_https;
 
 /// Set only by the TLS listener after a successful TLS handshake.
 #[derive(Clone, Copy)]
@@ -115,6 +120,7 @@ pub struct Router {
     client: reqwest::Client,
     circuits: Arc<RwLock<HashMap<String, UpstreamState>>>,
     proxy: ProxyConfig,
+    sso: Option<Arc<sso::Sso>>,
     metrics_enabled: bool,
     requests: Arc<AtomicU64>,
 }
@@ -137,11 +143,19 @@ impl Router {
             client,
             circuits: Arc::new(RwLock::new(HashMap::new())),
             proxy,
+            sso: None,
             metrics_enabled: std::env::var("BEACON_METRICS")
                 .map(|v| v == "true")
                 .unwrap_or(false),
             requests: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    pub fn with_sso(mut self, config: SsoConfig, auth: Arc<AuthManager>) -> Result<Self> {
+        if config.enabled {
+            self.sso = Some(Arc::new(sso::Sso::new(config, auth)?));
+        }
+        Ok(self)
     }
 
     /// Spawn a background health checker for all proxy upstreams.
@@ -261,33 +275,51 @@ impl Router {
             .collect()
     }
 
-    pub async fn handle(&self, req: Request) -> Result<Response> {
+    pub async fn handle(&self, mut req: Request) -> Result<Response> {
+        if normalize_request_authority(&mut req).is_err() {
+            return Ok(Response::builder()
+                .status(StatusCode::BAD_REQUEST)
+                .body(Body::from("Invalid request authority"))?);
+        }
+        sso::strip_identity(req.headers_mut());
+        let host = extract_request_host(&req);
+        let routes = self.routes.load();
+        let route = routes.iter().find(|entry| host_matches(&host, &entry.host));
+
+        if let Some(sso) = &self.sso {
+            if sso.is_portal(&host) {
+                self.requests.fetch_add(1, Ordering::Relaxed);
+                return Ok(sso.portal(req, &routes).await);
+            }
+            if let Some(response) =
+                sso.gate(&mut req, &host, route.map(|entry| entry.host.as_str()))
+            {
+                self.requests.fetch_add(1, Ordering::Relaxed);
+                return Ok(response);
+            }
+        }
+
         if req.uri().path() == "/metrics" && self.metrics_enabled {
             return Ok(Response::builder().header(header::CONTENT_TYPE, "text/plain; version=0.0.4")
                 .body(Body::from(format!("# HELP beacon_requests_total Public requests handled by Beacon\n# TYPE beacon_requests_total counter\nbeacon_requests_total {}\n", self.requests.load(Ordering::Relaxed))))?);
         }
         self.requests.fetch_add(1, Ordering::Relaxed);
-        let host = extract_request_host(&req);
 
-        let routes = self.routes.load();
-
-        for entry in routes.iter() {
-            if host_matches(&host, &entry.host) {
-                if self.is_websocket_upgrade(req.headers()) {
-                    if let Some(allowed) = &entry.websocket_allowed_origins {
-                        let mut origins = req.headers().get_all(header::ORIGIN).iter();
-                        let origin = origins.next().and_then(|v| v.to_str().ok());
-                        if origins.next().is_some()
-                            || !origin.is_some_and(|v| allowed.iter().any(|item| item == v))
-                        {
-                            return Ok(Response::builder()
-                                .status(StatusCode::FORBIDDEN)
-                                .body(Body::from("WebSocket Origin refused"))?);
-                        }
+        if let Some(entry) = route {
+            if self.is_websocket_upgrade(req.headers()) {
+                if let Some(allowed) = &entry.websocket_allowed_origins {
+                    let mut origins = req.headers().get_all(header::ORIGIN).iter();
+                    let origin = origins.next().and_then(|v| v.to_str().ok());
+                    if origins.next().is_some()
+                        || !origin.is_some_and(|v| allowed.iter().any(|item| item == v))
+                    {
+                        return Ok(Response::builder()
+                            .status(StatusCode::FORBIDDEN)
+                            .body(Body::from("WebSocket Origin refused"))?);
                     }
                 }
-                return self.dispatch_handler(req, &entry.handler).await;
             }
+            return self.dispatch_handler(req, &entry.handler).await;
         }
 
         Ok(Response::builder()
@@ -651,9 +683,24 @@ impl Router {
         ];
         let mut out = HeaderMap::new();
         for (name, value) in headers {
-            if !is_hop_by_hop(name.as_str()) && (preserve || !identity.contains(&name.as_str())) {
+            let name_str = name.as_str();
+            // Strip aliases regardless of trust: only canonical names participate
+            // in the forwarding policy, including when preservation is enabled.
+            let alias =
+                name_str.contains('_') && identity.contains(&name_str.replace('_', "-").as_str());
+            if name != header::HOST
+                && !alias
+                && !is_hop_by_hop(name_str)
+                && (preserve || !identity.contains(&name_str))
+            {
                 out.append(name.clone(), value.clone());
             }
+        }
+        // Route selection and upstream forwarding must use a single authority.
+        let mut hosts = headers.get_all(header::HOST).iter();
+        let host = hosts.next().filter(|_| hosts.next().is_none());
+        if let Some(host) = host {
+            out.insert(header::HOST, host.clone());
         }
         let scheme = if extensions.get::<TlsTransport>().is_some() {
             "https"
@@ -661,8 +708,8 @@ impl Router {
             "http"
         };
         if !preserve || !out.contains_key("x-forwarded-host") {
-            if let Some(host) = headers.get(header::HOST).cloned() {
-                out.insert("x-forwarded-host", host);
+            if let Some(host) = host {
+                out.insert("x-forwarded-host", host.clone());
             }
         }
         if !preserve || !out.contains_key("x-forwarded-proto") {
@@ -765,18 +812,19 @@ fn is_hop_by_hop(name: &str) -> bool {
 }
 
 fn should_forward_ws_header(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "authorization"
-            | "cookie"
-            | "origin"
-            | "user-agent"
-            | "x-forwarded-for"
-            | "x-forwarded-host"
-            | "x-forwarded-proto"
-            | "x-real-ip"
-            | "forwarded"
-    )
+    sso::IDENTITY_HEADERS.contains(&name)
+        || matches!(
+            name.to_ascii_lowercase().as_str(),
+            "authorization"
+                | "cookie"
+                | "origin"
+                | "user-agent"
+                | "x-forwarded-for"
+                | "x-forwarded-host"
+                | "x-forwarded-proto"
+                | "x-real-ip"
+                | "forwarded"
+        )
 }
 
 impl Default for Router {
@@ -849,6 +897,40 @@ fn normalize_upstream_base(upstream: &str, default_scheme: &str) -> String {
     } else {
         format!("{}://{}", default_scheme, trimmed)
     }
+}
+
+/// Ensure routing and forwarding agree on a single validated authority.
+fn normalize_request_authority(req: &mut Request) -> std::result::Result<(), ()> {
+    use axum::http::uri::Authority;
+    fn valid(authority: &Authority) -> bool {
+        let host = authority.host();
+        !host.is_empty()
+            && !authority.as_str().contains('@')
+            && !host.contains(',')
+            && (authority.as_str() == host || authority.port_u16().is_some())
+    }
+    let mut hosts = req.headers().get_all(header::HOST).iter();
+    let host = hosts.next();
+    if hosts.next().is_some() {
+        return Err(());
+    }
+    let uri = req.uri().authority();
+    if let Some(host) = host {
+        let authority: Authority = host.to_str().map_err(|_| ())?.parse().map_err(|_| ())?;
+        if !valid(&authority)
+            || uri.is_some_and(|uri| !authority.as_str().eq_ignore_ascii_case(uri.as_str()))
+        {
+            return Err(());
+        }
+    } else if let Some(uri) = uri {
+        // HTTP/2 and absolute-form requests can carry only URI authority.
+        if !valid(uri) {
+            return Err(());
+        }
+        let host = HeaderValue::from_str(uri.as_str()).map_err(|_| ())?;
+        req.headers_mut().insert(header::HOST, host);
+    }
+    Ok(())
 }
 
 fn extract_request_host(req: &Request) -> String {
@@ -1613,6 +1695,97 @@ mod tests {
         assert!(host_matches("example.com.", "example.com"));
         assert!(host_matches("www.example.com.", "example.com"));
         assert!(!host_matches("example.com", "www.example.com"));
+    }
+
+    #[test]
+    fn authority_normalization_preserves_single_host() {
+        for (uri, header) in [
+            ("/", Some("example.com:443")),
+            ("https://example.com:443/path", None),
+            ("https://example.com:443/path", Some("EXAMPLE.com:443")),
+        ] {
+            let mut req = Request::builder().uri(uri);
+            if let Some(host) = header {
+                req = req.header("host", host);
+            }
+            let mut req = req.body(Body::empty()).unwrap();
+            assert!(normalize_request_authority(&mut req).is_ok());
+            assert_eq!(extract_request_host(&req), "example.com");
+            let out = Router::default().forward_headers(req.headers(), req.extensions());
+            assert_eq!(out.get_all(header::HOST).iter().count(), 1);
+            assert_eq!(out[header::HOST], out["x-forwarded-host"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn authority_normalization_requires_single_host() {
+        let req = Request::builder()
+            .uri("/")
+            .header("host", "example.com")
+            .header("host", "example.com")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            Router::default().handle(req).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+
+    #[test]
+    fn authority_normalization_rejects_invalid_or_inconsistent_authority() {
+        for (uri, host) in [
+            ("/", "example.com:invalid"),
+            ("https://example.com:443/", "example.com:80"),
+        ] {
+            let mut req = Request::builder()
+                .uri(uri)
+                .header("host", host)
+                .body(Body::empty())
+                .unwrap();
+            assert!(normalize_request_authority(&mut req).is_err());
+        }
+    }
+
+    #[test]
+    fn forwarding_aliases_are_filtered_under_both_policies() {
+        for preserve in [false, true] {
+            let router = Router::new(
+                serde_json::from_value(serde_json::json!({
+                    "trusted_proxies": ["192.0.2.0/24"], "preserve_forwarded_headers": preserve
+                }))
+                .unwrap(),
+            );
+            let mut req = Request::builder()
+                .uri("/")
+                .header("host", "example.com")
+                .header("x-forwarded-proto", "https")
+                .header("x-custom_header", "retained")
+                .extension(axum::extract::ConnectInfo(
+                    "192.0.2.5:1234".parse::<std::net::SocketAddr>().unwrap(),
+                ))
+                .body(Body::empty())
+                .unwrap();
+            let aliases = [
+                "x_forwarded_for",
+                "x-forwarded_for",
+                "x_real_ip",
+                "x_forwarded_host",
+                "x-forwarded_proto",
+            ];
+            for alias in aliases {
+                req.headers_mut()
+                    .insert(alias, HeaderValue::from_static("fixture"));
+            }
+            let out = router.forward_headers(req.headers(), req.extensions());
+            for alias in aliases {
+                assert!(!out.contains_key(alias));
+            }
+            assert_eq!(out["x-custom_header"], "retained");
+            assert_eq!(
+                out["x-forwarded-proto"],
+                if preserve { "https" } else { "http" }
+            );
+        }
     }
 
     #[test]

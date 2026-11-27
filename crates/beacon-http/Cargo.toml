@@ -10,6 +10,7 @@ axum.workspace = true
 hyper.workspace = true
 tower.workspace = true
 tokio.workspace = true
+tokio-rustls.workspace = true
 tracing.workspace = true
 anyhow.workspace = true
 serde.workspace = true
@@ -22,3 +23,13 @@ tokio-tungstenite.workspace = true
 sha1.workspace = true
 base64.workspace = true
 hyper-util.workspace = true
+uuid.workspace = true
+percent-encoding = "2"
+ring = "0.17"
+serde_urlencoded = "0.7"
+url = "2"
+
+[dev-dependencies]
+bcrypt.workspace = true
+rcgen.workspace = true
+rustls.workspace = true

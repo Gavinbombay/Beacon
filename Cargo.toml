@@ -36,6 +36,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 toml = "0.8"
 arc-swap = "1.7"
 axum = "0.7"
+http = "1"
 hyper = "1"
 tower = "0.5"
 tower-http = { version = "0.5", features = ["fs", "cors", "trace"] }
@@ -92,4 +93,5 @@ opt-level = 3
 lto = true
 
 [dev-dependencies]
+tower = { workspace = true, features = ["util"] }
 reqwest = { workspace = true, features = ["http2"] }

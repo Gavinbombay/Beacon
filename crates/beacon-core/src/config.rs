@@ -13,6 +13,8 @@ pub struct BeaconConfig {
     #[serde(default)]
     pub auth: AuthConfig,
     #[serde(default)]
+    pub sso: SsoConfig,
+    #[serde(default)]
     pub sites: Vec<SiteConfig>,
     #[serde(default)]
     pub domains: Vec<DomainConfig>,
@@ -68,6 +70,10 @@ pub struct TlsConfig {
     pub acme_renew_days: u32,
     #[serde(default)]
     pub acme_staging: bool,
+    #[serde(default = "default_max_concurrent_handshakes")]
+    pub max_concurrent_handshakes: usize,
+    #[serde(default = "default_handshake_timeout_seconds")]
+    pub handshake_timeout_seconds: u64,
 }
 
 impl Default for TlsConfig {
@@ -82,6 +88,8 @@ impl Default for TlsConfig {
             acme_work_dir: default_acme_work_dir(),
             acme_renew_days: default_acme_renew_days(),
             acme_staging: false,
+            max_concurrent_handshakes: default_max_concurrent_handshakes(),
+            handshake_timeout_seconds: default_handshake_timeout_seconds(),
         }
     }
 }
@@ -104,6 +112,28 @@ fn default_acme_work_dir() -> String {
 
 fn default_acme_renew_days() -> u32 {
     30
+}
+
+fn default_max_concurrent_handshakes() -> usize {
+    128
+}
+
+fn default_handshake_timeout_seconds() -> u64 {
+    10
+}
+
+impl TlsConfig {
+    pub fn validate_handshake_limits(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            (1..=tokio::sync::Semaphore::MAX_PERMITS).contains(&self.max_concurrent_handshakes),
+            "tls.max_concurrent_handshakes must be a positive, supported semaphore capacity"
+        );
+        anyhow::ensure!(
+            self.handshake_timeout_seconds > 0,
+            "tls.handshake_timeout_seconds must be positive"
+        );
+        Ok(())
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -220,6 +250,110 @@ fn default_session_ttl_seconds() -> i64 {
     60 * 60 * 12
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SsoConfig {
+    pub enabled: bool,
+    pub portal_host: String,
+    pub cookie_domain: String,
+    pub cookie_name: String,
+    pub protected_hosts: Vec<String>,
+    pub bypass_bearer_paths: Vec<String>,
+    #[serde(deserialize_with = "deserialize_sso_ttl")]
+    pub session_ttl_seconds: u64,
+    pub signing_secret: Option<String>,
+}
+
+impl Default for SsoConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            portal_host: String::new(),
+            cookie_domain: String::new(),
+            cookie_name: "beacon_sso".into(),
+            protected_hosts: Vec::new(),
+            bypass_bearer_paths: ["/v1/", "/api/", "/mcp"].map(str::to_owned).into(),
+            session_ttl_seconds: 86400,
+            signing_secret: None,
+        }
+    }
+}
+
+fn deserialize_sso_ttl<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+    u64::deserialize(deserializer).map(|ttl| ttl.clamp(300, 604800))
+}
+
+impl SsoConfig {
+    pub fn validate(&self, auth_enabled: bool) -> anyhow::Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        anyhow::ensure!(auth_enabled, "sso.enabled requires enabled authentication");
+        let domain = self
+            .cookie_domain
+            .strip_prefix('.')
+            .unwrap_or(&self.cookie_domain);
+        anyhow::ensure!(
+            is_dns_name(domain),
+            "sso.cookie_domain must be a DNS domain"
+        );
+        anyhow::ensure!(
+            is_dns_name(&self.portal_host) && host_in_domain(&self.portal_host, domain),
+            "sso.portal_host must be within sso.cookie_domain"
+        );
+        anyhow::ensure!(
+            self.protected_hosts.iter().all(|pattern| {
+                let host = pattern.strip_prefix("*.").unwrap_or(pattern);
+                is_dns_name(host) && host_in_domain(host, domain)
+            }),
+            "sso.protected_hosts must contain DNS hosts or wildcard suffixes within sso.cookie_domain"
+        );
+        anyhow::ensure!(
+            http::HeaderName::from_bytes(self.cookie_name.as_bytes()).is_ok(),
+            "sso.cookie_name must be a valid cookie name"
+        );
+        anyhow::ensure!(
+            self.bypass_bearer_paths
+                .iter()
+                .all(|path| path.starts_with('/')),
+            "sso.bypass_bearer_paths must contain absolute path prefixes"
+        );
+        anyhow::ensure!(
+            self.signing_secret
+                .as_ref()
+                .is_none_or(|value| !value.trim().is_empty()),
+            "sso.signing_secret must be nonempty when provided"
+        );
+        Ok(())
+    }
+}
+
+pub fn is_dns_name(name: &str) -> bool {
+    name.len() <= 253
+        && name.contains('.')
+        && name.parse::<std::net::IpAddr>().is_err()
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+}
+
+pub fn host_in_domain(host: &str, domain: &str) -> bool {
+    host.eq_ignore_ascii_case(domain)
+        || host
+            .len()
+            .checked_sub(domain.len() + 1)
+            .filter(|start| *start > 0)
+            .and_then(|start| host.get(start..))
+            .and_then(|suffix| suffix.strip_prefix('.'))
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(domain))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SiteConfig {
     pub domain: String,
@@ -312,6 +446,8 @@ impl BeaconConfig {
                 "auth.session_ttl_seconds must be positive"
             );
         }
+        config.sso.validate(config.auth.enabled)?;
+        config.tls.validate_handshake_limits()?;
         Ok(config)
     }
 }
@@ -339,6 +475,7 @@ redacted_debug!(
     DnsConfig,
     StoreConfig,
     AuthConfig,
+    SsoConfig,
     TlsConfig,
     HandlerConfig
 );
@@ -356,6 +493,95 @@ mod config_tests {
             .expect("configured default host is an IP address");
         assert!(host.is_unspecified());
         assert!(!AuthConfig::default().enabled);
+    }
+
+    #[test]
+    fn tls_handshake_limits_default_and_validate() {
+        let mut value = valid();
+        let config = BeaconConfig::from_json(&value.to_string()).unwrap();
+        assert_eq!(config.tls.max_concurrent_handshakes, 128);
+        assert_eq!(config.tls.handshake_timeout_seconds, 10);
+        value["tls"] = serde_json::json!({"enabled": true});
+        let config = BeaconConfig::from_json(&value.to_string()).unwrap();
+        assert_eq!(config.tls.max_concurrent_handshakes, 128);
+        assert_eq!(config.tls.handshake_timeout_seconds, 10);
+        value["tls"] =
+            serde_json::json!({"max_concurrent_handshakes": 4, "handshake_timeout_seconds": 2});
+        let config = BeaconConfig::from_json(&value.to_string()).unwrap();
+        assert_eq!(config.tls.max_concurrent_handshakes, 4);
+        assert_eq!(config.tls.handshake_timeout_seconds, 2);
+        for (field, invalid) in [
+            ("max_concurrent_handshakes", 0),
+            (
+                "max_concurrent_handshakes",
+                tokio::sync::Semaphore::MAX_PERMITS as u64 + 1,
+            ),
+            ("handshake_timeout_seconds", 0),
+        ] {
+            let mut invalid_value = value.clone();
+            invalid_value["tls"][field] = invalid.into();
+            assert!(BeaconConfig::from_json(&invalid_value.to_string()).is_err());
+        }
+    }
+
+    #[test]
+    fn sso_is_opt_in_and_clamps_configured_ttl() {
+        let mut value = valid();
+        let config = BeaconConfig::from_json(&value.to_string()).unwrap();
+        assert!(!config.sso.enabled);
+        assert_eq!(config.sso.cookie_name, "beacon_sso");
+        assert_eq!(config.sso.bypass_bearer_paths, ["/v1/", "/api/", "/mcp"]);
+        assert_eq!(config.sso.session_ttl_seconds, 86400);
+        assert!(config.sso.signing_secret.is_none());
+
+        for (configured, expected) in [(0, 300), (450, 450), (604801, 604800)] {
+            value["sso"] = serde_json::json!({"session_ttl_seconds": configured});
+            let config = BeaconConfig::from_json(&value.to_string()).unwrap();
+            assert_eq!(config.sso.session_ttl_seconds, expected);
+        }
+    }
+
+    #[test]
+    fn enabled_sso_validates_cookie_scope_and_credentials() {
+        let mut value = valid();
+        let sso = serde_json::json!({
+            "enabled": true,
+            "portal_host": "auth.edge.test",
+            "cookie_domain": ".edge.test",
+            "protected_hosts": ["app.edge.test", "*.edge.test"]
+        });
+        value["sso"] = sso.clone();
+        assert!(BeaconConfig::from_json(&value.to_string()).is_err());
+        value["auth"] = serde_json::json!({"enabled": true, "username": "owner", "password": uuid::Uuid::new_v4().to_string()});
+        assert!(BeaconConfig::from_json(&value.to_string()).is_ok());
+
+        for (field, setting) in [
+            ("portal_host", serde_json::json!("auth.edge.test.evil.test")),
+            ("cookie_domain", serde_json::json!(".edge.test;Secure")),
+            ("protected_hosts", serde_json::json!(["*.another.example"])),
+            ("cookie_name", serde_json::json!("session=other")),
+            ("bypass_bearer_paths", serde_json::json!([""])),
+            ("signing_secret", serde_json::json!(" ")),
+        ] {
+            value["sso"] = sso.clone();
+            value["sso"][field] = setting;
+            assert!(
+                BeaconConfig::from_json(&value.to_string()).is_err(),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn sso_debug_redacts_signing_secret() {
+        let marker = uuid::Uuid::new_v4().to_string();
+        assert_redacted(
+            SsoConfig {
+                signing_secret: Some(marker.clone()),
+                ..Default::default()
+            },
+            &marker,
+        );
     }
 
     #[test]
@@ -477,6 +703,15 @@ mod config_tests {
             let mut v = valid();
             v["auth"] = auth;
             assert!(BeaconConfig::from_json(&v.to_string()).is_err());
+        }
+    }
+    #[test]
+    fn enabled_auth_accepts_positive_short_session_ttl() {
+        for ttl in [1, 59, 60] {
+            let mut v = valid();
+            v["auth"] = serde_json::json!({"enabled":true,"username":"admin","password":uuid::Uuid::new_v4().to_string(),"session_ttl_seconds":ttl});
+            let config = BeaconConfig::from_json(&v.to_string()).unwrap();
+            assert_eq!(config.auth.session_ttl_seconds, ttl);
         }
     }
     fn assert_redacted<T: std::fmt::Debug>(config: T, marker: &str) {
