@@ -1,6 +1,6 @@
 use super::{
-    json_no_store, now_seconds, oauth_error, random_token_b64url, OAuthProvider, RateBucket,
-    RegisteredClient, MAX_BODY_BYTES, MAX_REGISTER_SOURCES, REGISTER_LIMIT_PER_WINDOW,
+    json_no_store, now_seconds, oauth_error, random_token_b64url, OAuthProvider,
+    PersistedOAuthClient, RateBucket, RegisteredClient, MAX_BODY_BYTES, MAX_REGISTER_SOURCES, REGISTER_LIMIT_PER_WINDOW,
     REGISTER_WINDOW_SECONDS,
 };
 use axum::{
@@ -166,6 +166,34 @@ impl OAuthProvider {
             client_name: client_name.clone(),
             redirect_uris: deduped_uris.clone(),
         };
+
+        {
+            let state = self.state.read().unwrap();
+            if state.clients.len() >= self.max_registered_clients {
+                return oauth_error(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "invalid_client_metadata",
+                    "maximum registered clients reached",
+                );
+            }
+        }
+
+        if let Some(ref store) = self.persistence {
+            let persisted = PersistedOAuthClient {
+                client_id: client_id.clone(),
+                client_name: client_name.clone(),
+                redirect_uris: deduped_uris.clone(),
+                created_at: issued_at as i64,
+            };
+            if let Err(err) = store.upsert_client(persisted).await {
+                tracing::error!("failed to persist oauth client registration: {err}");
+                return oauth_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    "could not persist client registration",
+                );
+            }
+        }
 
         {
             let mut state = self.state.write().unwrap();

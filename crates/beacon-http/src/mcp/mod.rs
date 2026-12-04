@@ -6,6 +6,7 @@ use axum::{
 };
 use beacon_core::ProxyConfig;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 
 pub(crate) const MAX_MCP_REQUEST_BYTES: usize = 2 * 1024 * 1024;
@@ -163,6 +164,9 @@ pub(crate) fn has_non_identity_encoding(headers: &HeaderMap) -> bool {
 #[derive(Debug)]
 pub(crate) struct RequestInspection {
     pub(crate) has_tools_list: bool,
+    pub(crate) has_tools_call: bool,
+    pub(crate) tool_call_id: Value,
+    pub(crate) rewritten_body: Option<Vec<u8>>,
 }
 
 fn jsonrpc_error_response(status: StatusCode, id: Value, code: i64, message: &str) -> Response {
@@ -183,21 +187,70 @@ fn jsonrpc_error_response(status: StatusCode, id: Value, code: i64, message: &st
         .expect("jsonrpc error response")
 }
 
-/// Inspect a POST /mcp JSON-RPC body (single or batch) when `allowed_tools` is configured.
+/// Build a fast 200 OK JSON-RPC tool error result when a tool response exceeds
+/// the configured web context budget, preserving Mcp-Session-Id if present.
+pub(crate) fn tool_budget_exceeded_response(
+    id: Value,
+    cap: usize,
+    mcp_session_id: Option<&HeaderValue>,
+) -> Response {
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": {
+            "isError": true,
+            "content": [
+                {
+                    "type": "text",
+                    "text": format!(
+                        "Tool response exceeded web context budget ({} bytes). Retry with slim=true, search_resources, or a narrower filter.",
+                        cap
+                    )
+                }
+            ]
+        }
+    })
+    .to_string();
+    let mut builder = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::CACHE_CONTROL, "no-store");
+    if let Some(sid) = mcp_session_id {
+        builder = builder.header("mcp-session-id", sid.clone());
+    }
+    builder
+        .body(Body::from(payload))
+        .expect("tool budget exceeded response")
+}
+
+/// Inspect (and optionally inject default_tool_args into) a POST /mcp JSON-RPC body.
 /// Rejects malformed JSON, non-object/non-array payloads, malformed `tools/call`, and
 /// disallowed tool calls fail-closed before proxying upstream.
 pub(crate) fn inspect_mcp_post_body(
     body: &[u8],
-    allowlist: &[String],
+    allowlist: Option<&[String]>,
+    default_tool_args: Option<&BTreeMap<String, Value>>,
 ) -> Result<RequestInspection, Response> {
-    let parsed: Value = serde_json::from_slice(body).map_err(|_| {
+    let mut parsed: Value = serde_json::from_slice(body).map_err(|_| {
         jsonrpc_error_response(StatusCode::BAD_REQUEST, Value::Null, -32700, "Parse error")
     })?;
 
     let mut has_tools_list = false;
-    match &parsed {
+    let mut has_tools_call = false;
+    let mut tool_call_id = Value::Null;
+    let mut modified = false;
+
+    match &mut parsed {
         Value::Object(obj) => {
-            inspect_jsonrpc_item(obj, allowlist, &mut has_tools_list)?;
+            inspect_jsonrpc_item(
+                obj,
+                allowlist,
+                default_tool_args,
+                &mut has_tools_list,
+                &mut has_tools_call,
+                &mut tool_call_id,
+                &mut modified,
+            )?;
         }
         Value::Array(items) => {
             if items.is_empty() {
@@ -209,7 +262,7 @@ pub(crate) fn inspect_mcp_post_body(
                 ));
             }
             for item in items {
-                let Some(obj) = item.as_object() else {
+                let Some(obj) = item.as_object_mut() else {
                     return Err(jsonrpc_error_response(
                         StatusCode::BAD_REQUEST,
                         Value::Null,
@@ -217,7 +270,15 @@ pub(crate) fn inspect_mcp_post_body(
                         "Invalid Request",
                     ));
                 };
-                inspect_jsonrpc_item(obj, allowlist, &mut has_tools_list)?;
+                inspect_jsonrpc_item(
+                    obj,
+                    allowlist,
+                    default_tool_args,
+                    &mut has_tools_list,
+                    &mut has_tools_call,
+                    &mut tool_call_id,
+                    &mut modified,
+                )?;
             }
         }
         _ => {
@@ -230,17 +291,32 @@ pub(crate) fn inspect_mcp_post_body(
         }
     }
 
-    Ok(RequestInspection { has_tools_list })
+    let rewritten_body = if modified {
+        serde_json::to_vec(&parsed).ok()
+    } else {
+        None
+    };
+
+    Ok(RequestInspection {
+        has_tools_list,
+        has_tools_call,
+        tool_call_id,
+        rewritten_body,
+    })
 }
 
 fn inspect_jsonrpc_item(
-    obj: &serde_json::Map<String, Value>,
-    allowlist: &[String],
+    obj: &mut serde_json::Map<String, Value>,
+    allowlist: Option<&[String]>,
+    default_tool_args: Option<&BTreeMap<String, Value>>,
     has_tools_list: &mut bool,
+    has_tools_call: &mut bool,
+    tool_call_id: &mut Value,
+    modified: &mut bool,
 ) -> Result<(), Response> {
     let id = obj.get("id").cloned().unwrap_or(Value::Null);
-    let method = obj.get("method").and_then(Value::as_str);
-    match method {
+    let method = obj.get("method").and_then(Value::as_str).map(str::to_owned);
+    match method.as_deref() {
         Some("tools/list") => {
             *has_tools_list = true;
             Ok(())
@@ -251,7 +327,8 @@ fn inspect_jsonrpc_item(
                 .and_then(Value::as_object)
                 .and_then(|p| p.get("name"))
                 .and_then(Value::as_str)
-                .filter(|name| !name.is_empty());
+                .filter(|name| !name.is_empty())
+                .map(str::to_owned);
             let Some(tool_name) = tool_name else {
                 return Err(jsonrpc_error_response(
                     StatusCode::BAD_REQUEST,
@@ -260,13 +337,41 @@ fn inspect_jsonrpc_item(
                     "Invalid Request: tools/call requires string params.name",
                 ));
             };
-            if !allowlist.iter().any(|allowed| allowed == tool_name) {
-                return Err(jsonrpc_error_response(
-                    StatusCode::OK,
-                    id,
-                    -32003,
-                    "Tool not allowed",
-                ));
+            if let Some(allowlist) = allowlist {
+                if !allowlist.iter().any(|allowed| allowed == &tool_name) {
+                    return Err(jsonrpc_error_response(
+                        StatusCode::OK,
+                        id,
+                        -32003,
+                        "Tool not allowed",
+                    ));
+                }
+            }
+            if !*has_tools_call {
+                *tool_call_id = id;
+            }
+            *has_tools_call = true;
+
+            if let Some(defaults_map) = default_tool_args {
+                if let Some(Value::Object(tool_defaults)) = defaults_map.get(&tool_name) {
+                    if let Some(Value::Object(params)) = obj.get_mut("params") {
+                        let needs_obj = matches!(params.get("arguments"), None | Some(Value::Null));
+                        if needs_obj {
+                            params.insert(
+                                "arguments".to_string(),
+                                Value::Object(serde_json::Map::new()),
+                            );
+                        }
+                        if let Some(Value::Object(args)) = params.get_mut("arguments") {
+                            for (k, v) in tool_defaults {
+                                if !args.contains_key(k) {
+                                    args.insert(k.clone(), v.clone());
+                                    *modified = true;
+                                }
+                            }
+                        }
+                    }
+                }
             }
             Ok(())
         }
@@ -406,24 +511,24 @@ mod tests {
         let allow = vec!["bootstrap".to_string(), "ready".to_string()];
 
         let ok_req = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bootstrap","arguments":{}}}"#;
-        assert!(inspect_mcp_post_body(ok_req, &allow).is_ok());
+        assert!(inspect_mcp_post_body(ok_req, Some(&allow), None).is_ok());
 
         let blocked_req = br#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"dispatch_run","arguments":{}}}"#;
-        let resp = inspect_mcp_post_body(blocked_req, &allow).unwrap_err();
+        let resp = inspect_mcp_post_body(blocked_req, Some(&allow), None).unwrap_err();
         assert_eq!(resp.status(), StatusCode::OK);
 
         let missing_name = br#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{}}"#;
-        let resp = inspect_mcp_post_body(missing_name, &allow).unwrap_err();
+        let resp = inspect_mcp_post_body(missing_name, Some(&allow), None).unwrap_err();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
         let batch_with_blocked = br#"[
             {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bootstrap"}},
             {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"approve_release"}}
         ]"#;
-        assert!(inspect_mcp_post_body(batch_with_blocked, &allow).is_err());
+        assert!(inspect_mcp_post_body(batch_with_blocked, Some(&allow), None).is_err());
 
         let tools_list = br#"{"jsonrpc":"2.0","id":4,"method":"tools/list"}"#;
-        let insp = inspect_mcp_post_body(tools_list, &allow).unwrap();
+        let insp = inspect_mcp_post_body(tools_list, Some(&allow), None).unwrap();
         assert!(insp.has_tools_list);
     }
 
@@ -457,5 +562,33 @@ mod tests {
         // Invalid JSON in SSE fails closed
         let bad_sse = b"event: message\ndata: {not-json\n\n";
         assert!(filter_sse_tools_list_body(bad_sse, &allow).is_err());
+    }
+
+    #[test]
+    fn default_tool_args_injects_missing_keys_and_preserves_explicit_keys() {
+        let mut defaults = BTreeMap::new();
+        defaults.insert("bootstrap".to_string(), json!({"slim": true, "limit": 10}));
+
+        // Empty arguments -> injects both slim and limit
+        let req = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bootstrap","arguments":{}}}"#;
+        let insp = inspect_mcp_post_body(req, None, Some(&defaults)).unwrap();
+        assert!(insp.has_tools_call);
+        assert_eq!(insp.tool_call_id, json!(1));
+        let rewritten: Value = serde_json::from_slice(&insp.rewritten_body.unwrap()).unwrap();
+        assert_eq!(rewritten["params"]["arguments"]["slim"], json!(true));
+        assert_eq!(rewritten["params"]["arguments"]["limit"], json!(10));
+
+        // Omitted arguments -> creates arguments object and injects defaults
+        let omitted = br#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"bootstrap"}}"#;
+        let insp2 = inspect_mcp_post_body(omitted, None, Some(&defaults)).unwrap();
+        let rewritten2: Value = serde_json::from_slice(&insp2.rewritten_body.unwrap()).unwrap();
+        assert_eq!(rewritten2["params"]["arguments"]["slim"], json!(true));
+
+        // Explicit caller key preserved
+        let explicit = br#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"bootstrap","arguments":{"slim":false}}}"#;
+        let insp3 = inspect_mcp_post_body(explicit, None, Some(&defaults)).unwrap();
+        let rewritten3: Value = serde_json::from_slice(&insp3.rewritten_body.unwrap()).unwrap();
+        assert_eq!(rewritten3["params"]["arguments"]["slim"], json!(false));
+        assert_eq!(rewritten3["params"]["arguments"]["limit"], json!(10));
     }
 }

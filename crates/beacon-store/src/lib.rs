@@ -2,7 +2,10 @@
 compile_error!("test-seams is restricted to debug test builds");
 
 use anyhow::Result;
-use beacon_core::{AuditLog, McpPublishConfig, OperationRecord, Site, SiteExposure};
+use beacon_core::{
+    AuditLog, McpPublishConfig, OperationRecord, PersistedOAuthClient, PersistedRefreshToken,
+    Site, SiteExposure,
+};
 use chrono::{DateTime, Utc};
 use sqlx_core::{pool::Pool, row::Row};
 use sqlx_postgres::{PgPoolOptions, Postgres};
@@ -447,6 +450,112 @@ impl Store {
         Ok(row.map(map_operation))
     }
 
+    pub async fn load_oauth_clients(&self) -> Result<Vec<PersistedOAuthClient>> {
+        let rows = sqlx_core::query::query(
+            "SELECT client_id, client_name, redirect_uris, created_at FROM oauth_clients ORDER BY created_at ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let uris_val: serde_json::Value = row.get("redirect_uris");
+            let redirect_uris: Vec<String> = serde_json::from_value(uris_val).unwrap_or_default();
+            let created_at: i64 = row.get("created_at");
+            out.push(PersistedOAuthClient {
+                client_id: row.get("client_id"),
+                client_name: row.get("client_name"),
+                redirect_uris,
+                created_at: created_at.max(0) as u64,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn upsert_oauth_client(&self, client: &PersistedOAuthClient) -> Result<()> {
+        let uris_json = serde_json::to_value(&client.redirect_uris)?;
+        sqlx_core::query::query(
+            r#"INSERT INTO oauth_clients (client_id, client_name, redirect_uris, created_at)
+               VALUES ($1, $2, $3, $4)
+               ON CONFLICT (client_id) DO UPDATE SET
+                   client_name = EXCLUDED.client_name,
+                   redirect_uris = EXCLUDED.redirect_uris"#,
+        )
+        .bind(&client.client_id)
+        .bind(&client.client_name)
+        .bind(&uris_json)
+        .bind(client.created_at as i64)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn load_oauth_refresh_tokens(
+        &self,
+        now_secs: u64,
+    ) -> Result<Vec<PersistedRefreshToken>> {
+        let rows = sqlx_core::query::query(
+            "SELECT token_hash, family_id, subject, client_id, resource, scope, exp, revoked, created_at FROM oauth_refresh_tokens WHERE exp > $1",
+        )
+        .bind(now_secs as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| PersistedRefreshToken {
+                token_hash: row.get("token_hash"),
+                family_id: row.get("family_id"),
+                subject: row.get("subject"),
+                client_id: row.get("client_id"),
+                resource: row.get("resource"),
+                scope: row.get("scope"),
+                exp: row.get::<i64, _>("exp").max(0) as u64,
+                revoked: row.get("revoked"),
+                created_at: row.get::<i64, _>("created_at").max(0) as u64,
+            })
+            .collect())
+    }
+
+    pub async fn upsert_oauth_refresh_token(&self, token: &PersistedRefreshToken) -> Result<()> {
+        sqlx_core::query::query(
+            r#"INSERT INTO oauth_refresh_tokens
+                   (token_hash, family_id, subject, client_id, resource, scope, exp, revoked, created_at)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+               ON CONFLICT (token_hash) DO UPDATE SET
+                   revoked = EXCLUDED.revoked,
+                   exp = EXCLUDED.exp"#,
+        )
+        .bind(&token.token_hash)
+        .bind(&token.family_id)
+        .bind(&token.subject)
+        .bind(&token.client_id)
+        .bind(&token.resource)
+        .bind(&token.scope)
+        .bind(token.exp as i64)
+        .bind(token.revoked)
+        .bind(token.created_at as i64)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn revoke_oauth_refresh_family(&self, family_id: &[u8]) -> Result<()> {
+        sqlx_core::query::query(
+            "UPDATE oauth_refresh_tokens SET revoked = TRUE WHERE family_id = $1",
+        )
+        .bind(family_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn prune_expired_oauth_refresh_tokens(&self, now_secs: u64) -> Result<u64> {
+        let res = sqlx_core::query::query("DELETE FROM oauth_refresh_tokens WHERE exp <= $1")
+            .bind(now_secs as i64)
+            .execute(&self.pool)
+            .await?;
+        Ok(res.rows_affected())
+    }
+
     pub async fn list_operations(&self, limit: i64) -> Result<Vec<OperationRecord>> {
         let rows = sqlx_core::query::query(
             "SELECT id, op_type, status, request, result, error, started_at, updated_at, completed_at FROM operations ORDER BY started_at DESC LIMIT $1",
@@ -631,6 +740,25 @@ fn migration_statements() -> Vec<&'static str> {
         #[cfg(feature = "game_forward")]
         r#"CREATE UNIQUE INDEX IF NOT EXISTS game_forwards_port_proto
                 ON game_forwards(public_port, protocol)"#,
+        r#"CREATE TABLE IF NOT EXISTS oauth_clients (
+                client_id TEXT PRIMARY KEY,
+                client_name TEXT NOT NULL,
+                redirect_uris JSONB NOT NULL,
+                created_at BIGINT NOT NULL
+            )"#,
+        r#"CREATE TABLE IF NOT EXISTS oauth_refresh_tokens (
+                token_hash BYTEA PRIMARY KEY,
+                family_id BYTEA NOT NULL,
+                subject TEXT NOT NULL,
+                client_id TEXT NOT NULL,
+                resource TEXT NOT NULL,
+                scope TEXT NOT NULL,
+                exp BIGINT NOT NULL,
+                revoked BOOLEAN NOT NULL DEFAULT FALSE,
+                created_at BIGINT NOT NULL
+            )"#,
+        r#"CREATE INDEX IF NOT EXISTS oauth_refresh_tokens_family_idx
+                ON oauth_refresh_tokens(family_id)"#,
         r#"CREATE TABLE IF NOT EXISTS operations (
                 id UUID PRIMARY KEY,
                 op_type TEXT NOT NULL,

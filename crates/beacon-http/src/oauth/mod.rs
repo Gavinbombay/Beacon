@@ -42,6 +42,41 @@ const REGISTER_LIMIT_PER_WINDOW: u32 = 20;
 const REGISTER_WINDOW_SECONDS: u64 = 600;
 const CSRF_COOKIE_NAME: &str = "beacon_oauth_csrf";
 
+pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistedOAuthClient {
+    pub client_id: String,
+    pub client_name: String,
+    pub redirect_uris: Vec<String>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistedRefreshToken {
+    pub token_hash: [u8; 32],
+    pub family_id: Uuid,
+    pub subject: String,
+    pub client_id: String,
+    pub resource: String,
+    pub scope: String,
+    pub exp: i64,
+    pub revoked: bool,
+    pub created_at: i64,
+}
+
+pub trait OAuthPersistence: Send + Sync {
+    fn load_clients(&self) -> BoxFuture<'_, anyhow::Result<Vec<PersistedOAuthClient>>>;
+    fn upsert_client(&self, client: PersistedOAuthClient) -> BoxFuture<'_, anyhow::Result<()>>;
+    fn load_refresh_tokens(&self) -> BoxFuture<'_, anyhow::Result<Vec<PersistedRefreshToken>>>;
+    fn upsert_refresh_token(
+        &self,
+        token: PersistedRefreshToken,
+    ) -> BoxFuture<'_, anyhow::Result<()>>;
+    fn revoke_refresh_family(&self, family_id: Uuid) -> BoxFuture<'_, anyhow::Result<()>>;
+    fn prune_expired_refresh_tokens(&self, now: i64) -> BoxFuture<'_, anyhow::Result<()>>;
+}
+
 pub(crate) trait SessionVerifier: Send + Sync {
     fn verify_session(&self, headers: &HeaderMap) -> Option<String>;
     fn login_redirect_url(&self, next_url: &str) -> Option<String>;
@@ -102,6 +137,7 @@ pub(super) struct AuthCodeRecord {
 #[derive(Clone)]
 pub(super) struct RefreshTokenRecord {
     pub family_id: Uuid,
+    pub created_at: u64,
     pub client_id: String,
     pub subject: String,
     pub resource: String,
@@ -176,6 +212,7 @@ pub(crate) struct OAuthProvider {
     pub(super) refresh_token_ttl_seconds: u64,
     pub(super) auth_code_ttl_seconds: u64,
     pub(super) max_registered_clients: usize,
+    pub(super) persistence: Option<Arc<dyn OAuthPersistence>>,
     pub(super) state: RwLock<OAuthState>,
 }
 
@@ -212,8 +249,61 @@ impl OAuthProvider {
             refresh_token_ttl_seconds: config.refresh_token_ttl_seconds.clamp(300, 7_776_000),
             auth_code_ttl_seconds: config.auth_code_ttl_seconds.clamp(15, 600),
             max_registered_clients: config.max_registered_clients.clamp(1, 4096),
+            persistence: None,
             state: RwLock::new(OAuthState::default()),
         })
+    }
+
+    pub(crate) fn with_persistence(
+        mut self,
+        persistence: Option<Arc<dyn OAuthPersistence>>,
+    ) -> Self {
+        self.persistence = persistence;
+        self
+    }
+
+    pub(crate) async fn load_persisted(&self) -> Result<()> {
+        let Some(ref store) = self.persistence else {
+            return Ok(());
+        };
+        let now = now_seconds();
+        if let Err(err) = store.prune_expired_refresh_tokens(now as i64).await {
+            tracing::warn!("failed to prune expired oauth refresh tokens on startup: {err}");
+        }
+        let clients = store.load_clients().await?;
+        let tokens = store.load_refresh_tokens().await?;
+
+        let mut state = self.state.write().unwrap();
+        state.prune(now);
+        for c in clients {
+            state.clients.insert(
+                c.client_id.clone(),
+                RegisteredClient {
+                    client_id: c.client_id,
+                    client_name: c.client_name,
+                    redirect_uris: c.redirect_uris,
+                },
+            );
+        }
+        for t in tokens {
+            if t.exp <= now as i64 {
+                continue;
+            }
+            state.refresh_tokens.insert(
+                t.token_hash,
+                RefreshTokenRecord {
+                    family_id: t.family_id,
+                    created_at: t.created_at.max(0) as u64,
+                    client_id: t.client_id,
+                    subject: t.subject,
+                    resource: t.resource,
+                    scope: t.scope,
+                    exp: t.exp as u64,
+                    used: t.revoked,
+                },
+            );
+        }
+        Ok(())
     }
 
     pub(crate) fn is_oauth_path(path: &str) -> bool {

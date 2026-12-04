@@ -1,6 +1,6 @@
 use super::{
     canonicalize_resource_url, json_no_store, now_seconds, oauth_error, random_token_b64url,
-    sha256_bytes, AccessTokenClaims, OAuthProvider, RefreshTokenRecord, MAX_BODY_BYTES,
+    sha256_bytes, AccessTokenClaims, OAuthProvider, PersistedRefreshToken, RefreshTokenRecord, MAX_BODY_BYTES,
     MAX_REFRESH_TOKENS,
 };
 use axum::{
@@ -95,8 +95,8 @@ impl OAuthProvider {
         };
 
         match form.grant_type.as_str() {
-            "authorization_code" => self.exchange_auth_code(host, &client_id, &form),
-            "refresh_token" => self.exchange_refresh_token(host, &client_id, &form),
+            "authorization_code" => self.exchange_auth_code(host, &client_id, &form).await,
+            "refresh_token" => self.exchange_refresh_token(host, &client_id, &form).await,
             _ => oauth_error(
                 StatusCode::BAD_REQUEST,
                 "unsupported_grant_type",
@@ -105,7 +105,7 @@ impl OAuthProvider {
         }
     }
 
-    fn exchange_auth_code(&self, host: &str, client_id: &str, form: &TokenRequest) -> Response {
+    async fn exchange_auth_code(&self, host: &str, client_id: &str, form: &TokenRequest) -> Response {
         let Some(code) = form.code.as_deref().filter(|s| !s.is_empty()) else {
             return oauth_error(StatusCode::BAD_REQUEST, "invalid_request", "code is required");
         };
@@ -136,80 +136,81 @@ impl OAuthProvider {
         let expected_challenge =
             URL_SAFE_NO_PAD.encode(digest::digest(&digest::SHA256, code_verifier.as_bytes()));
 
-        let (subject, scope, resource, family_id) = {
+        let mut replay_family = None;
+        let outcome = {
             let mut state = self.state.write().unwrap();
             state.prune(now);
 
-            let Some(record) = state.auth_codes.get_mut(&code_hash) else {
-                return oauth_error(
-                    StatusCode::BAD_REQUEST,
+            match state.auth_codes.get_mut(&code_hash) {
+                None => Err((
                     "invalid_grant",
                     "authorization code is invalid or expired",
-                );
-            };
-
-            if record.used {
-                let family = record.family_id;
-                state.revoke_family(family, now);
-                return oauth_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_grant",
-                    "authorization code has already been used",
-                );
-            }
-
-            if record.exp <= now {
-                state.auth_codes.remove(&code_hash);
-                return oauth_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_grant",
-                    "authorization code has expired",
-                );
-            }
-
-            if record.client_id != client_id || record.redirect_uri != redirect_uri {
-                return oauth_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_grant",
-                    "authorization code does not match client or redirect_uri",
-                );
-            }
-
-            if let Some(ref requested_resource) = form.resource {
-                match canonicalize_resource_url(requested_resource) {
-                    Some(ref canon) if canon == &record.resource => {}
-                    _ => {
-                        return oauth_error(
-                            StatusCode::BAD_REQUEST,
-                            "invalid_target",
-                            "requested resource does not match authorization grant",
-                        );
+                )),
+                Some(record) if record.used => {
+                    let family = record.family_id;
+                    state.revoke_family(family, now);
+                    replay_family = Some(family);
+                    Err(("invalid_grant", "authorization code has already been used"))
+                }
+                Some(record) if record.exp <= now => {
+                    state.auth_codes.remove(&code_hash);
+                    Err(("invalid_grant", "authorization code has expired"))
+                }
+                Some(record)
+                    if record.client_id != client_id || record.redirect_uri != redirect_uri =>
+                {
+                    Err((
+                        "invalid_grant",
+                        "authorization code does not match client or redirect_uri",
+                    ))
+                }
+                Some(record) => {
+                    if let Some(ref requested_resource) = form.resource {
+                        match canonicalize_resource_url(requested_resource) {
+                            Some(ref canon) if canon == &record.resource => {}
+                            _ => {
+                                return oauth_error(
+                                    StatusCode::BAD_REQUEST,
+                                    "invalid_target",
+                                    "requested resource does not match authorization grant",
+                                );
+                            }
+                        }
+                    }
+                    if !self.ct_eq(
+                        expected_challenge.as_bytes(),
+                        record.code_challenge.as_bytes(),
+                    ) {
+                        Err(("invalid_grant", "PKCE code_verifier verification failed"))
+                    } else {
+                        record.used = true;
+                        Ok((
+                            record.subject.clone(),
+                            record.scope.clone(),
+                            record.resource.clone(),
+                            record.family_id,
+                        ))
                     }
                 }
             }
-
-            if !self.ct_eq(expected_challenge.as_bytes(), record.code_challenge.as_bytes())
-            {
-                return oauth_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_grant",
-                    "PKCE code_verifier verification failed",
-                );
-            }
-
-            record.used = true;
-            (
-                record.subject.clone(),
-                record.scope.clone(),
-                record.resource.clone(),
-                record.family_id,
-            )
         };
 
-        self.issue_token_pair(host, client_id, &subject, &resource, &scope, family_id, now)
+        if let Some(family) = replay_family {
+            if let Some(ref store) = self.persistence {
+                if let Err(err) = store.revoke_refresh_family(family).await {
+                    tracing::warn!("failed to persist oauth family revocation: {err}");
+                }
+            }
+        }
+        let (subject, scope, resource, family_id) = match outcome {
+            Ok(v) => v,
+            Err((err, desc)) => return oauth_error(StatusCode::BAD_REQUEST, err, desc),
+        };
+
+        self.issue_token_pair(host, client_id, &subject, &resource, &scope, family_id, now).await
     }
 
-    fn exchange_refresh_token(
+    async fn exchange_refresh_token(
         &self,
         host: &str,
         client_id: &str,
@@ -226,89 +227,113 @@ impl OAuthProvider {
         let now = now_seconds();
         let rt_hash = sha256_bytes(refresh_token.as_bytes());
 
-        let (subject, scope, resource, family_id) = {
+        let mut replay_family = None;
+        let outcome = {
             let mut state = self.state.write().unwrap();
             state.prune(now);
 
-            let Some(record) = state.refresh_tokens.get_mut(&rt_hash) else {
-                return oauth_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_grant",
-                    "refresh token is invalid or expired",
-                );
-            };
-
-            if record.used {
-                let family = record.family_id;
-                state.revoke_family(family, now);
-                return oauth_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_grant",
-                    "refresh token reuse detected; token family revoked",
-                );
-            }
-
-            if record.exp <= now {
-                state.refresh_tokens.remove(&rt_hash);
-                return oauth_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_grant",
-                    "refresh token has expired",
-                );
-            }
-
-            if record.client_id != client_id {
-                return oauth_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_grant",
-                    "refresh token does not belong to client",
-                );
-            }
-
-            if let Some(ref requested_resource) = form.resource {
-                match canonicalize_resource_url(requested_resource) {
-                    Some(ref canon) if canon == &record.resource => {}
-                    _ => {
-                        return oauth_error(
-                            StatusCode::BAD_REQUEST,
-                            "invalid_target",
-                            "requested resource does not match refresh grant",
-                        );
+            match state.refresh_tokens.get_mut(&rt_hash) {
+                None => Err(("invalid_grant", "refresh token is invalid or expired")),
+                Some(record) if record.used => {
+                    let family = record.family_id;
+                    state.revoke_family(family, now);
+                    replay_family = Some(family);
+                    Err((
+                        "invalid_grant",
+                        "refresh token reuse detected; token family revoked",
+                    ))
+                }
+                Some(record) if record.exp <= now => {
+                    state.refresh_tokens.remove(&rt_hash);
+                    Err(("invalid_grant", "refresh token has expired"))
+                }
+                Some(record) if record.client_id != client_id => {
+                    Err(("invalid_grant", "refresh token does not belong to client"))
+                }
+                Some(record) => {
+                    if let Some(ref requested_resource) = form.resource {
+                        match canonicalize_resource_url(requested_resource) {
+                            Some(ref canon) if canon == &record.resource => {}
+                            _ => {
+                                return oauth_error(
+                                    StatusCode::BAD_REQUEST,
+                                    "invalid_target",
+                                    "requested resource does not match refresh grant",
+                                );
+                            }
+                        }
                     }
+
+                    let effective_scope = match form
+                        .scope
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(req_scope) => {
+                            let granted: Vec<&str> = record.scope.split_whitespace().collect();
+                            let requested: Vec<&str> = req_scope.split_whitespace().collect();
+                            if requested.is_empty()
+                                || !requested.iter().all(|s| granted.contains(s))
+                            {
+                                return oauth_error(
+                                    StatusCode::BAD_REQUEST,
+                                    "invalid_scope",
+                                    "requested scope exceeds original grant",
+                                );
+                            }
+                            requested.join(" ")
+                        }
+                        None => record.scope.clone(),
+                    };
+
+                    record.used = true;
+                    let rotated_old = PersistedRefreshToken {
+                        token_hash: rt_hash,
+                        family_id: record.family_id,
+                        subject: record.subject.clone(),
+                        client_id: record.client_id.clone(),
+                        resource: record.resource.clone(),
+                        scope: record.scope.clone(),
+                        exp: record.exp as i64,
+                        revoked: true,
+                        created_at: record.created_at as i64,
+                    };
+                    Ok((
+                        record.subject.clone(),
+                        effective_scope,
+                        record.resource.clone(),
+                        record.family_id,
+                        rotated_old,
+                    ))
                 }
             }
-
-            let effective_scope = match form.scope.as_deref().map(str::trim).filter(|s| !s.is_empty())
-            {
-                Some(req_scope) => {
-                    let granted: Vec<&str> = record.scope.split_whitespace().collect();
-                    let requested: Vec<&str> = req_scope.split_whitespace().collect();
-                    if requested.is_empty() || !requested.iter().all(|s| granted.contains(s)) {
-                        return oauth_error(
-                            StatusCode::BAD_REQUEST,
-                            "invalid_scope",
-                            "requested scope exceeds original grant",
-                        );
-                    }
-                    requested.join(" ")
-                }
-                None => record.scope.clone(),
-            };
-
-            record.used = true;
-            (
-                record.subject.clone(),
-                effective_scope,
-                record.resource.clone(),
-                record.family_id,
-            )
         };
 
+        if let Some(family) = replay_family {
+            if let Some(ref store) = self.persistence {
+                if let Err(err) = store.revoke_refresh_family(family).await {
+                    tracing::warn!("failed to persist oauth family revocation: {err}");
+                }
+            }
+        }
+        let (subject, scope, resource, family_id, rotated_old) = match outcome {
+            Ok(v) => v,
+            Err((err, desc)) => return oauth_error(StatusCode::BAD_REQUEST, err, desc),
+        };
+
+        if let Some(ref store) = self.persistence {
+            if let Err(err) = store.upsert_refresh_token(rotated_old).await {
+                tracing::warn!("failed to persist rotated refresh token tombstone: {err}");
+            }
+        }
+
         self.issue_token_pair(host, client_id, &subject, &resource, &scope, family_id, now)
+            .await
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn issue_token_pair(
+    async fn issue_token_pair(
         &self,
         host: &str,
         client_id: &str,
@@ -349,6 +374,28 @@ impl OAuthProvider {
         let rt_hash = sha256_bytes(refresh_token.as_bytes());
         let refresh_exp = now + self.refresh_token_ttl_seconds;
 
+        if let Some(ref store) = self.persistence {
+            let persisted = PersistedRefreshToken {
+                token_hash: rt_hash,
+                family_id,
+                subject: subject.to_string(),
+                client_id: client_id.to_string(),
+                resource: resource.to_string(),
+                scope: scope.to_string(),
+                exp: refresh_exp as i64,
+                revoked: false,
+                created_at: now as i64,
+            };
+            if let Err(err) = store.upsert_refresh_token(persisted).await {
+                tracing::error!("failed to persist oauth refresh token: {err}");
+                return oauth_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    "could not persist refresh token",
+                );
+            }
+        }
+
         {
             let mut state = self.state.write().unwrap();
             state.prune(now);
@@ -363,6 +410,7 @@ impl OAuthProvider {
                 rt_hash,
                 RefreshTokenRecord {
                     family_id,
+                    created_at: now,
                     client_id: client_id.to_string(),
                     subject: subject.to_string(),
                     resource: resource.to_string(),

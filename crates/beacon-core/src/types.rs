@@ -1,4 +1,5 @@
 use chrono::{DateTime, Utc};
+use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -27,6 +28,9 @@ impl SiteExposure {
     }
 }
 
+pub const MAX_MCP_TOOL_RESULT_BYTES: usize = 8 * 1024 * 1024;
+pub const WEB_SAFE_DEFAULT_TOOL_RESULT_BYTES: usize = 65536;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpPublishConfig {
     #[serde(default)]
@@ -39,6 +43,12 @@ pub struct McpPublishConfig {
     pub allowed_tools: Option<Vec<String>>,
     #[serde(default)]
     pub upstream_bearer_env: Option<String>,
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub default_tool_args: Option<BTreeMap<String, serde_json::Value>>,
+    #[serde(default)]
+    pub max_tool_result_bytes: Option<usize>,
 }
 
 fn default_mcp_path() -> String {
@@ -53,6 +63,9 @@ impl Default for McpPublishConfig {
             require_oauth: true,
             allowed_tools: None,
             upstream_bearer_env: None,
+            profile: None,
+            default_tool_args: None,
+            max_tool_result_bytes: None,
         }
     }
 }
@@ -95,8 +108,64 @@ impl McpPublishConfig {
                 "mcp.allowed_tools must not contain empty tool names"
             );
         }
+        if let Some(profile) = &self.profile {
+            anyhow::ensure!(
+                matches!(profile.as_str(), "web_safe" | "full"),
+                "mcp.profile must be 'web_safe' or 'full'"
+            );
+        }
+        if let Some(defaults) = &self.default_tool_args {
+            for (tool, args) in defaults {
+                anyhow::ensure!(
+                    !tool.trim().is_empty(),
+                    "mcp.default_tool_args keys must not be empty"
+                );
+                anyhow::ensure!(
+                    args.is_object(),
+                    "mcp.default_tool_args values must be JSON objects"
+                );
+            }
+        }
+        if let Some(cap) = self.max_tool_result_bytes {
+            anyhow::ensure!(
+                (1024..=MAX_MCP_TOOL_RESULT_BYTES).contains(&cap),
+                "mcp.max_tool_result_bytes must be between 1024 and {}",
+                MAX_MCP_TOOL_RESULT_BYTES
+            );
+        }
         Ok(())
     }
+
+    pub fn effective_max_tool_result_bytes(&self) -> Option<usize> {
+        if let Some(cap) = self.max_tool_result_bytes {
+            return Some(cap);
+        }
+        if self.profile.as_deref() == Some("web_safe") {
+            return Some(WEB_SAFE_DEFAULT_TOOL_RESULT_BYTES);
+        }
+        None
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedOAuthClient {
+    pub client_id: String,
+    pub client_name: String,
+    pub redirect_uris: Vec<String>,
+    pub created_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedRefreshToken {
+    pub token_hash: Vec<u8>,
+    pub family_id: Vec<u8>,
+    pub subject: String,
+    pub client_id: String,
+    pub resource: String,
+    pub scope: String,
+    pub exp: u64,
+    pub revoked: bool,
+    pub created_at: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -303,6 +372,43 @@ mod tests {
             assert!(cfg.validate(SiteExposure::Public).is_err(), "{bad_env}");
         }
         cfg.upstream_bearer_env = Some("BEACON_MCP_UPSTREAM_STREAMLINE".to_string());
+        assert!(cfg.validate(SiteExposure::Public).is_ok());
+    }
+
+    #[test]
+    fn mcp_web_safe_profile_defaults_and_validation() {
+        let mut cfg = McpPublishConfig {
+            enabled: true,
+            profile: Some("web_safe".into()),
+            ..Default::default()
+        };
+        assert!(cfg.validate(SiteExposure::Public).is_ok());
+        assert_eq!(cfg.effective_max_tool_result_bytes(), Some(65536));
+
+        cfg.max_tool_result_bytes = Some(32768);
+        assert!(cfg.validate(SiteExposure::Public).is_ok());
+        assert_eq!(cfg.effective_max_tool_result_bytes(), Some(32768));
+
+        cfg.max_tool_result_bytes = Some(512);
+        assert!(cfg.validate(SiteExposure::Public).is_err());
+        cfg.max_tool_result_bytes = Some(MAX_MCP_TOOL_RESULT_BYTES + 1);
+        assert!(cfg.validate(SiteExposure::Public).is_err());
+        cfg.max_tool_result_bytes = None;
+
+        cfg.profile = Some("invalid".into());
+        assert!(cfg.validate(SiteExposure::Public).is_err());
+        cfg.profile = Some("full".into());
+        assert!(cfg.validate(SiteExposure::Public).is_ok());
+        assert_eq!(cfg.effective_max_tool_result_bytes(), None);
+
+        let mut bad_args = BTreeMap::new();
+        bad_args.insert("bootstrap".into(), serde_json::json!(["not_an_object"]));
+        cfg.default_tool_args = Some(bad_args);
+        assert!(cfg.validate(SiteExposure::Public).is_err());
+
+        let mut ok_args = BTreeMap::new();
+        ok_args.insert("bootstrap".into(), serde_json::json!({"slim": true}));
+        cfg.default_tool_args = Some(ok_args);
         assert!(cfg.validate(SiteExposure::Public).is_ok());
     }
 }

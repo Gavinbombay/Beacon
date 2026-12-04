@@ -801,3 +801,153 @@ async fn consent_synchronizer_token_works_without_csrf_cookie_and_rejects_wrong_
     assert!(loc.contains("code="));
     assert!(loc.contains("state=st-sync"));
 }
+
+#[derive(Default)]
+struct MockPersistence {
+    clients: RwLock<HashMap<String, PersistedOAuthClient>>,
+    tokens: RwLock<HashMap<[u8; 32], PersistedRefreshToken>>,
+}
+
+impl OAuthPersistence for MockPersistence {
+    fn load_clients(&self) -> BoxFuture<'_, anyhow::Result<Vec<PersistedOAuthClient>>> {
+        let list = self.clients.read().unwrap().values().cloned().collect();
+        Box::pin(async move { Ok(list) })
+    }
+
+    fn upsert_client(&self, client: PersistedOAuthClient) -> BoxFuture<'_, anyhow::Result<()>> {
+        self.clients
+            .write()
+            .unwrap()
+            .insert(client.client_id.clone(), client);
+        Box::pin(async move { Ok(()) })
+    }
+
+    fn load_refresh_tokens(&self) -> BoxFuture<'_, anyhow::Result<Vec<PersistedRefreshToken>>> {
+        let list = self.tokens.read().unwrap().values().cloned().collect();
+        Box::pin(async move { Ok(list) })
+    }
+
+    fn upsert_refresh_token(
+        &self,
+        token: PersistedRefreshToken,
+    ) -> BoxFuture<'_, anyhow::Result<()>> {
+        self.tokens.write().unwrap().insert(token.token_hash, token);
+        Box::pin(async move { Ok(()) })
+    }
+
+    fn revoke_refresh_family(&self, family_id: Uuid) -> BoxFuture<'_, anyhow::Result<()>> {
+        for t in self.tokens.write().unwrap().values_mut() {
+            if t.family_id == family_id {
+                t.revoked = true;
+            }
+        }
+        Box::pin(async move { Ok(()) })
+    }
+
+    fn prune_expired_refresh_tokens(&self, now: i64) -> BoxFuture<'_, anyhow::Result<()>> {
+        self.tokens.write().unwrap().retain(|_, t| t.exp > now);
+        Box::pin(async move { Ok(()) })
+    }
+}
+
+#[tokio::test]
+async fn persisted_clients_and_refresh_tokens_survive_restart_and_detect_replay() {
+    let store = Arc::new(MockPersistence::default());
+    let sso1 = Arc::new(MockSso {
+        subject: Some("scott".to_string()),
+    });
+    let provider1 = test_provider(16, Some(sso1)).with_persistence(Some(store.clone()));
+    provider1.load_persisted().await.unwrap();
+
+    let redirect_uri = "https://gemini.google.com/oauth/callback";
+    let client_id = register_client(&provider1, redirect_uri).await;
+    let verifier = "pkce-verifier-persistence-restart-test-0123456789abcdef012345";
+    let challenge = s256_challenge(verifier);
+
+    let code = approve_and_get_code(&provider1, &client_id, redirect_uri, &challenge, "st-p1").await;
+    let tok_body = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("grant_type", "authorization_code")
+        .append_pair("client_id", &client_id)
+        .append_pair("redirect_uri", redirect_uri)
+        .append_pair("code", &code)
+        .append_pair("code_verifier", verifier)
+        .finish();
+    let req = Request::builder()
+        .method("POST")
+        .uri("/oauth/token")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from(tok_body))
+        .unwrap();
+    let resp = provider1
+        .handle(req, "mcp-streamline.thaladex.app", "/mcp")
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let tok1 = read_json(resp).await;
+    let refresh_token_1 = tok1["refresh_token"].as_str().unwrap().to_string();
+
+    // Simulate restart: construct a brand-new OAuthProvider hydrated from the same persistence.
+    let sso2 = Arc::new(MockSso {
+        subject: Some("scott".to_string()),
+    });
+    let provider2 = test_provider(16, Some(sso2)).with_persistence(Some(store.clone()));
+    provider2.load_persisted().await.unwrap();
+
+    // 1. Registered client survives restart (authorize succeeds without re-registering).
+    let code2 = approve_and_get_code(&provider2, &client_id, redirect_uri, &challenge, "st-p2").await;
+    assert!(!code2.is_empty());
+
+    // 2. Refresh token issued before restart rotates cleanly on provider2.
+    let rt1_body = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("grant_type", "refresh_token")
+        .append_pair("client_id", &client_id)
+        .append_pair("refresh_token", &refresh_token_1)
+        .finish();
+    let req = Request::builder()
+        .method("POST")
+        .uri("/oauth/token")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from(rt1_body.clone()))
+        .unwrap();
+    let resp = provider2
+        .handle(req, "mcp-streamline.thaladex.app", "/mcp")
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let tok2 = read_json(resp).await;
+    let access_token_2 = tok2["access_token"].as_str().unwrap().to_string();
+    let refresh_token_2 = tok2["refresh_token"].as_str().unwrap().to_string();
+    assert!(provider2
+        .verify_mcp_bearer(&access_token_2, "https://mcp-streamline.thaladex.app/mcp")
+        .is_ok());
+
+    // Simulate a second restart: replaying old refresh_token_1 must still be detected and revoke family.
+    let provider3 = test_provider(16, None).with_persistence(Some(store.clone()));
+    provider3.load_persisted().await.unwrap();
+
+    let req = Request::builder()
+        .method("POST")
+        .uri("/oauth/token")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from(rt1_body))
+        .unwrap();
+    let resp = provider3
+        .handle(req, "mcp-streamline.thaladex.app", "/mcp")
+        .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // Family revocation prevents refresh_token_2 from being used either.
+    let rt2_body = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("grant_type", "refresh_token")
+        .append_pair("client_id", &client_id)
+        .append_pair("refresh_token", &refresh_token_2)
+        .finish();
+    let req = Request::builder()
+        .method("POST")
+        .uri("/oauth/token")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from(rt2_body))
+        .unwrap();
+    let resp = provider3
+        .handle(req, "mcp-streamline.thaladex.app", "/mcp")
+        .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}

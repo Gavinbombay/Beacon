@@ -46,6 +46,7 @@ impl oauth::SessionVerifier for sso::Sso {
 }
 
 pub use https::serve_https;
+pub use oauth::{BoxFuture, OAuthPersistence, PersistedOAuthClient, PersistedRefreshToken};
 
 /// Set only by the TLS listener after a successful TLS handshake.
 #[derive(Clone, Copy)]
@@ -179,10 +180,20 @@ impl Router {
     }
 
     pub fn with_oauth(
+        self,
+        config: OAuthConfig,
+        auth: Arc<AuthManager>,
+        sso_signing_secret: Option<String>,
+    ) -> Result<Self> {
+        self.with_oauth_persistence(config, auth, sso_signing_secret, None)
+    }
+
+    pub fn with_oauth_persistence(
         mut self,
         mut config: OAuthConfig,
         auth: Arc<AuthManager>,
         sso_signing_secret: Option<String>,
+        persistence: Option<Arc<dyn oauth::OAuthPersistence>>,
     ) -> Result<Self> {
         if config.enabled || self.sso.is_some() {
             if config.signing_secret.is_none() {
@@ -192,9 +203,18 @@ impl Router {
                 .sso
                 .clone()
                 .map(|s| s as Arc<dyn oauth::SessionVerifier>);
-            self.oauth = Some(Arc::new(oauth::OAuthProvider::new(config, auth, verifier)?));
+            let provider =
+                oauth::OAuthProvider::new(config, auth, verifier)?.with_persistence(persistence);
+            self.oauth = Some(Arc::new(provider));
         }
         Ok(self)
+    }
+
+    pub async fn load_persisted_oauth(&self) -> Result<()> {
+        if let Some(oauth) = &self.oauth {
+            oauth.load_persisted().await?;
+        }
+        Ok(())
     }
 
     /// Spawn a background health checker for all proxy upstreams.
@@ -508,7 +528,12 @@ impl Router {
         }
 
         let allowlist = mcp_cfg.allowed_tools.as_deref();
-        if allowlist.is_some() {
+        let default_tool_args = mcp_cfg.default_tool_args.as_ref();
+        let effective_tool_cap = mcp_cfg.effective_max_tool_result_bytes();
+        let inspect_post =
+            allowlist.is_some() || default_tool_args.is_some() || effective_tool_cap.is_some();
+
+        if inspect_post {
             parts.headers.remove(header::ACCEPT_ENCODING);
             parts.headers.insert(
                 header::ACCEPT_ENCODING,
@@ -525,7 +550,7 @@ impl Router {
         }
 
         let max_req = self.proxy.max_request_body_bytes.min(mcp::MAX_MCP_REQUEST_BYTES);
-        let body_bytes = match to_bytes(body, max_req).await {
+        let mut body_bytes = match to_bytes(body, max_req).await {
             Ok(bytes) => bytes,
             Err(_) => {
                 return Ok(Response::builder()
@@ -536,12 +561,20 @@ impl Router {
         };
 
         let mut should_filter_response = false;
-        if let Some(allowlist) = allowlist {
-            if parts.method == axum::http::Method::POST {
-                match mcp::inspect_mcp_post_body(&body_bytes, allowlist) {
-                    Ok(insp) => should_filter_response = insp.has_tools_list,
-                    Err(resp) => return Ok(resp),
+        let mut has_tools_call = false;
+        let mut tool_call_id = Value::Null;
+        if inspect_post && parts.method == axum::http::Method::POST {
+            match mcp::inspect_mcp_post_body(&body_bytes, allowlist, default_tool_args) {
+                Ok(insp) => {
+                    should_filter_response = insp.has_tools_list && allowlist.is_some();
+                    has_tools_call = insp.has_tools_call;
+                    tool_call_id = insp.tool_call_id;
+                    if let Some(rewritten) = insp.rewritten_body {
+                        body_bytes = rewritten.into();
+                        parts.headers.remove(header::CONTENT_LENGTH);
+                    }
                 }
+                Err(resp) => return Ok(resp),
             }
         }
 
@@ -636,6 +669,41 @@ impl Router {
                         .body(Body::from("Malformed MCP tools/list upstream response"))?);
                 };
                 return Ok(builder.body(Body::from(filtered))?);
+            }
+        }
+
+        if has_tools_call && status.is_success() {
+            if let Some(cap) = effective_tool_cap {
+                let session_hdr = resp.headers().get("mcp-session-id").cloned();
+                let mut builder = Response::builder().status(status);
+                for (name, value) in resp.headers() {
+                    if !is_hop_by_hop(name.as_str()) && name != header::CONTENT_LENGTH {
+                        builder = builder.header(name, value);
+                    }
+                }
+
+                let mut raw = Vec::new();
+                let mut stream = resp.bytes_stream();
+                while let Some(chunk) = stream.next().await {
+                    let chunk = match chunk {
+                        Ok(c) => c,
+                        Err(_) => {
+                            return Ok(Response::builder()
+                                .status(StatusCode::BAD_GATEWAY)
+                                .body(Body::from("Failed reading MCP upstream response"))?);
+                        }
+                    };
+                    if raw.len().saturating_add(chunk.len()) > cap {
+                        drop(stream);
+                        return Ok(mcp::tool_budget_exceeded_response(
+                            tool_call_id,
+                            cap,
+                            session_hdr.as_ref(),
+                        ));
+                    }
+                    raw.extend_from_slice(&chunk);
+                }
+                return Ok(builder.body(Body::from(raw))?);
             }
         }
 
@@ -2426,6 +2494,7 @@ mod tests {
                 require_oauth: true,
                 allowed_tools: Some(vec!["bootstrap".into()]),
                 upstream_bearer_env: Some(env_key.into()),
+                ..Default::default()
             }),
             created_at: Default::default(),
             updated_at: Default::default(),
@@ -2800,5 +2869,135 @@ mod tests {
             router.handle(matched).await.unwrap().status(),
             StatusCode::FOUND
         );
+    }
+
+    #[tokio::test]
+    async fn mcp_web_safe_default_args_and_result_budget_guard() {
+        use axum::{routing::post, Router as AxumRouter};
+        use std::collections::BTreeMap;
+
+        let app = AxumRouter::new().route(
+            "/mcp",
+            post(|body: axum::body::Bytes| async move {
+                let val: Value = serde_json::from_slice(&body).unwrap();
+                let name = val["params"]["name"].as_str().unwrap_or("");
+                if name == "bootstrap" {
+                    let slim = val["params"]["arguments"]["slim"].as_bool().unwrap_or(false);
+                    let payload = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": val["id"],
+                        "result": {"content": [{"type": "text", "text": if slim { "slim-ok" } else { "full" }}]}
+                    })
+                    .to_string();
+                    return Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header("mcp-session-id", "sess-slim")
+                        .body(Body::from(payload))
+                        .unwrap();
+                }
+                // Oversized tool response
+                let huge = "X".repeat(4096);
+                let payload = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": val["id"],
+                    "result": {"content": [{"type": "text", "text": huge}]}
+                })
+                .to_string();
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("mcp-session-id", "sess-huge")
+                    .body(Body::from(payload))
+                    .unwrap()
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let mut defaults = BTreeMap::new();
+        defaults.insert("bootstrap".to_string(), serde_json::json!({"slim": true}));
+
+        let router = Router::new(ProxyConfig::default());
+        router.update_sites(vec![Site {
+            id: Default::default(),
+            domain: "example.com".into(),
+            subdomain: "mcp".into(),
+            handler_type: "proxy".into(),
+            handler_config: serde_json::json!({"upstream": format!("http://{addr}")}),
+            tls_enabled: false,
+            status: "active".into(),
+            exposure: SiteExposure::Lan,
+            mcp: Some(McpPublishConfig {
+                enabled: true,
+                path: "/mcp".into(),
+                require_oauth: false,
+                allowed_tools: Some(vec!["bootstrap".into(), "read_resource".into()]),
+                upstream_bearer_env: None,
+                profile: Some("web_safe".into()),
+                default_tool_args: Some(defaults),
+                max_tool_result_bytes: Some(1024),
+            }),
+            created_at: Default::default(),
+            updated_at: Default::default(),
+        }]);
+
+        let lan_peer = axum::extract::ConnectInfo(
+            "127.0.0.1:40000".parse::<std::net::SocketAddr>().unwrap(),
+        );
+
+        // 1. bootstrap({}) automatically receives slim=true at upstream
+        let req1 = Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/mcp")
+            .header(header::HOST, "mcp.example.com")
+            .header(header::CONTENT_TYPE, "application/json")
+            .extension(lan_peer)
+            .body(Body::from(
+                r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"bootstrap","arguments":{}}}"#,
+            ))
+            .unwrap();
+        let resp1 = router.handle(req1).await.unwrap();
+        assert_eq!(resp1.status(), StatusCode::OK);
+        let body1: Value =
+            serde_json::from_slice(&to_bytes(resp1.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body1["result"]["content"][0]["text"], "slim-ok");
+
+        // 2. Oversized read_resource response triggers fast 200 OK JSON-RPC isError budget guard
+        let req2 = Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/mcp")
+            .header(header::HOST, "mcp.example.com")
+            .header(header::CONTENT_TYPE, "application/json")
+            .extension(lan_peer)
+            .body(Body::from(
+                r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"read_resource","arguments":{"id":"big"}}}"#,
+            ))
+            .unwrap();
+        let resp2 = router.handle(req2).await.unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK);
+        assert_eq!(
+            resp2
+                .headers()
+                .get("mcp-session-id")
+                .and_then(|v| v.to_str().ok()),
+            Some("sess-huge")
+        );
+        let body2: Value =
+            serde_json::from_slice(&to_bytes(resp2.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(body2["id"], 12);
+        assert_eq!(body2["result"]["isError"], true);
+        assert!(body2["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("1024 bytes"));
+
+        server.abort();
     }
 }

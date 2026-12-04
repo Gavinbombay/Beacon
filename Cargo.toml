@@ -64,6 +64,7 @@ name = "beacon"
 path = "src/main.rs"
 
 [dependencies]
+uuid.workspace = true
 beacon-core = { path = "crates/beacon-core" }
 beacon-http = { path = "crates/beacon-http" }
 beacon-tls = { path = "crates/beacon-tls" }

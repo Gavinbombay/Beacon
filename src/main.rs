@@ -7,11 +7,120 @@ use beacon_core::{BeaconConfig, DomainConfig, Site, SsoConfig};
 use beacon_dns::provider;
 #[cfg(feature = "game_forward")]
 use beacon_forward::ForwardManager;
-use beacon_http::{serve_https, Router};
+use beacon_http::{
+    serve_https, BoxFuture, OAuthPersistence, PersistedOAuthClient, PersistedRefreshToken, Router,
+};
 use beacon_store::Store;
 use beacon_tls::TlsManager;
 use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
 use std::sync::Arc;
+
+struct StoreOAuthPersistence {
+    store: Arc<Store>,
+}
+
+impl OAuthPersistence for StoreOAuthPersistence {
+    fn load_clients(&self) -> BoxFuture<'_, Result<Vec<PersistedOAuthClient>>> {
+        let store = Arc::clone(&self.store);
+        Box::pin(async move {
+            let rows = store.load_oauth_clients().await?;
+            Ok(rows
+                .into_iter()
+                .map(|c| PersistedOAuthClient {
+                    client_id: c.client_id,
+                    client_name: c.client_name,
+                    redirect_uris: c.redirect_uris,
+                    created_at: c.created_at as i64,
+                })
+                .collect())
+        })
+    }
+
+    fn upsert_client(&self, client: PersistedOAuthClient) -> BoxFuture<'_, Result<()>> {
+        let store = Arc::clone(&self.store);
+        Box::pin(async move {
+            store
+                .upsert_oauth_client(&beacon_core::PersistedOAuthClient {
+                    client_id: client.client_id,
+                    client_name: client.client_name,
+                    redirect_uris: client.redirect_uris,
+                    created_at: client.created_at.max(0) as u64,
+                })
+                .await
+        })
+    }
+
+    fn load_refresh_tokens(&self) -> BoxFuture<'_, Result<Vec<PersistedRefreshToken>>> {
+        let store = Arc::clone(&self.store);
+        Box::pin(async move {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let rows = store.load_oauth_refresh_tokens(now).await?;
+            let mut out = Vec::with_capacity(rows.len());
+            for t in rows {
+                let Ok(token_hash): std::result::Result<[u8; 32], _> = t.token_hash.try_into()
+                else {
+                    continue;
+                };
+                let Ok(family_id) = uuid::Uuid::from_slice(&t.family_id) else {
+                    continue;
+                };
+                out.push(PersistedRefreshToken {
+                    token_hash,
+                    family_id,
+                    subject: t.subject,
+                    client_id: t.client_id,
+                    resource: t.resource,
+                    scope: t.scope,
+                    exp: t.exp as i64,
+                    revoked: t.revoked,
+                    created_at: t.created_at as i64,
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    fn upsert_refresh_token(&self, token: PersistedRefreshToken) -> BoxFuture<'_, Result<()>> {
+        let store = Arc::clone(&self.store);
+        Box::pin(async move {
+            store
+                .upsert_oauth_refresh_token(&beacon_core::PersistedRefreshToken {
+                    token_hash: token.token_hash.to_vec(),
+                    family_id: token.family_id.as_bytes().to_vec(),
+                    subject: token.subject,
+                    client_id: token.client_id,
+                    resource: token.resource,
+                    scope: token.scope,
+                    exp: token.exp.max(0) as u64,
+                    revoked: token.revoked,
+                    created_at: token.created_at.max(0) as u64,
+                })
+                .await
+        })
+    }
+
+    fn revoke_refresh_family(&self, family_id: uuid::Uuid) -> BoxFuture<'_, Result<()>> {
+        let store = Arc::clone(&self.store);
+        Box::pin(async move {
+            store
+                .revoke_oauth_refresh_family(family_id.as_bytes())
+                .await
+        })
+    }
+
+    fn prune_expired_refresh_tokens(&self, now: i64) -> BoxFuture<'_, Result<()>> {
+        let store = Arc::clone(&self.store);
+        Box::pin(async move {
+            let _ = store
+                .prune_expired_oauth_refresh_tokens(now.max(0) as u64)
+                .await?;
+            Ok(())
+        })
+    }
+}
 
 /// SNI cert resolver backed by TlsManager (hot certs) with file-cert fallback.
 struct HotSniResolver {
@@ -87,15 +196,22 @@ async fn main() -> Result<()> {
     let brain = Arc::new(Brain::new(config.brain.clone()));
     let dns = provider(config.dns.clone())?;
     let auth = Arc::new(AuthManager::new(config.auth.clone()));
+    let oauth_persistence: Arc<dyn OAuthPersistence> = Arc::new(StoreOAuthPersistence {
+        store: Arc::clone(&store),
+    });
     let http_router = Arc::new(
         Router::new(config.proxy.clone())
             .with_sso(config.sso.clone(), Arc::clone(&auth))?
-            .with_oauth(
+            .with_oauth_persistence(
                 config.oauth.clone(),
                 Arc::clone(&auth),
                 config.sso.signing_secret.clone(),
+                Some(oauth_persistence),
             )?,
     );
+    if let Err(e) = http_router.load_persisted_oauth().await {
+        tracing::warn!("failed to hydrate persisted OAuth state at startup: {e}");
+    }
     #[cfg(feature = "game_forward")]
     let forwards = ForwardManager::new_shared();
 
