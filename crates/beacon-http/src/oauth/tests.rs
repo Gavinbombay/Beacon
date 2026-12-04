@@ -405,6 +405,7 @@ async fn authorize_security_checks_and_login_redirect() {
         .to_str()
         .unwrap();
     assert!(csp.contains("frame-ancestors 'none'"));
+    assert!(!csp.contains("form-action"));
     let csrf_cookie = extract_csrf_cookie(&resp);
     let html = String::from_utf8(to_bytes(resp.into_body(), 1024 * 1024).await.unwrap().to_vec())
         .unwrap();

@@ -247,11 +247,6 @@ impl OAuthProvider {
             );
         }
 
-        let redirect_origin = Url::parse(redirect_uri)
-            .ok()
-            .map(|u| u.origin().ascii_serialization())
-            .unwrap_or_default();
-
         let redirect_host_display = Url::parse(redirect_uri)
             .ok()
             .and_then(|u| {
@@ -319,7 +314,7 @@ impl OAuthProvider {
         );
 
         let mut resp = (StatusCode::OK, Html(body_html)).into_response();
-        apply_consent_security_headers(&mut resp, &redirect_origin);
+        apply_consent_security_headers(&mut resp);
         set_csrf_cookie(&mut resp, &csrf_token, CONSENT_TTL_SECONDS);
         resp
     }
@@ -591,15 +586,10 @@ fn set_csrf_cookie(response: &mut Response, value: &str, max_age: u64) {
     }
 }
 
-fn apply_consent_security_headers(response: &mut Response, redirect_origin: &str) {
+fn apply_consent_security_headers(response: &mut Response) {
     let style_hash = STANDARD.encode(digest::digest(&digest::SHA256, CONSENT_CSS.as_bytes()));
-    let form_action = if redirect_origin.is_empty() || redirect_origin == "null" {
-        "'self'".to_string()
-    } else {
-        format!("'self' {redirect_origin}")
-    };
     let csp = format!(
-        "default-src 'none'; style-src 'sha256-{style_hash}'; form-action {form_action}; base-uri 'none'; frame-ancestors 'none'"
+        "default-src 'none'; style-src 'sha256-{style_hash}'; base-uri 'none'; frame-ancestors 'none'"
     );
     let headers = response.headers_mut();
     if let Ok(val) = HeaderValue::from_str(&csp) {
@@ -639,7 +629,7 @@ fn html_error(status: StatusCode, title: &str, message: &str) -> Response {
         message = escape_html(message),
     );
     let mut resp = (status, Html(html)).into_response();
-    apply_consent_security_headers(&mut resp, "");
+    apply_consent_security_headers(&mut resp);
     resp
 }
 
