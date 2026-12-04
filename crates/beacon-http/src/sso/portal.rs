@@ -13,7 +13,7 @@ use serde_json::json;
 use std::{collections::BTreeSet, net::SocketAddr};
 use uuid::Uuid;
 
-const MAX_LOGIN_BYTES: usize = 16 * 1024;
+const MAX_LOGIN_BYTES: usize = 32 * 1024;
 pub(super) const STYLES: &str = include_str!("portal.css");
 
 #[derive(Deserialize)]

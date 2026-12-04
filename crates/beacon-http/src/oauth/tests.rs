@@ -670,3 +670,46 @@ async fn expired_auth_code_and_bearer_error_variants() {
         Err(AuthError::InvalidSignature)
     );
 }
+
+#[tokio::test]
+async fn long_2048_byte_state_round_trips_through_authorize() {
+    let sso = Arc::new(MockSso {
+        subject: Some("scott".to_string()),
+    });
+    let provider = test_provider(16, Some(sso));
+    let redirect_uri = "https://gemini.google.com/oauth/callback";
+    let client_id = register_client(&provider, redirect_uri).await;
+    let verifier = "pkce-verifier-long-state-test-0123456789abcdef0123456789abcdef";
+    let challenge = s256_challenge(verifier);
+    let long_state = "S".repeat(2048);
+
+    // Unauthenticated GET preserves the 2048-byte state inside the SSO login redirect next URL.
+    let q = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("response_type", "code")
+        .append_pair("client_id", &client_id)
+        .append_pair("redirect_uri", redirect_uri)
+        .append_pair("code_challenge", &challenge)
+        .append_pair("code_challenge_method", "S256")
+        .append_pair("state", &long_state)
+        .finish();
+    let unauth_req = Request::builder()
+        .method("GET")
+        .uri(format!("/oauth/authorize?{q}"))
+        .body(Body::empty())
+        .unwrap();
+    let unauth_resp = provider
+        .handle(unauth_req, "mcp-streamline.thaladex.app", "/mcp")
+        .await;
+    assert_eq!(unauth_resp.status(), StatusCode::FOUND);
+    let login_loc = unauth_resp
+        .headers()
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(login_loc.starts_with("https://auth.thaladex.app/login?next="));
+
+    // Authenticated GET + POST approve returns the exact 2048-byte state and valid code.
+    let code = approve_and_get_code(&provider, &client_id, redirect_uri, &challenge, &long_state).await;
+    assert!(!code.is_empty());
+}

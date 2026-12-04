@@ -117,7 +117,7 @@ impl OAuthProvider {
         }
 
         let state_param = match params.state {
-            Some(ref s) if s.len() > 512 || s.chars().any(char::is_control) => {
+            Some(ref s) if s.len() > 8192 || s.chars().any(char::is_control) => {
                 return redirect_oauth_error(
                     redirect_uri,
                     "invalid_request",
@@ -520,7 +520,7 @@ fn normalize_scope(raw: Option<&str>) -> Result<String, &'static str> {
     let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok("mcp".to_string());
     };
-    if raw.len() > 256 {
+    if raw.len() > 1024 {
         return Err("scope exceeds maximum length");
     }
     let mut tokens = Vec::new();
