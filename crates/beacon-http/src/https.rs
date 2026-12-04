@@ -1,4 +1,4 @@
-use crate::TlsTransport;
+use crate::{TlsServerName, TlsTransport};
 use anyhow::Result;
 use std::{sync::Arc, time::Duration};
 use tokio::{net::TcpListener, sync::Semaphore};
@@ -43,9 +43,15 @@ pub async fn serve_https(
                     return;
                 }
             };
+            let sni = stream
+                .get_ref()
+                .1
+                .server_name()
+                .map(|s| s.trim_end_matches('.').to_ascii_lowercase());
             let service = hyper_util::service::TowerToHyperService::new(
                 app.layer(axum::Extension(axum::extract::ConnectInfo(peer)))
-                    .layer(axum::Extension(TlsTransport)),
+                    .layer(axum::Extension(TlsTransport))
+                    .layer(axum::Extension(TlsServerName(sni))),
             );
             let io = hyper_util::rt::TokioIo::new(stream);
             if hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new())

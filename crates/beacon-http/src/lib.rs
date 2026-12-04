@@ -51,6 +51,10 @@ pub use https::serve_https;
 #[derive(Clone, Copy)]
 pub struct TlsTransport;
 
+/// Verified TLS ClientHello SNI captured by the TLS listener.
+#[derive(Clone)]
+pub struct TlsServerName(pub Option<String>);
+
 #[derive(Clone, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum Handler {
@@ -322,6 +326,14 @@ impl Router {
         }
         sso::strip_identity(req.headers_mut());
         let host = extract_request_host(&req);
+        if let Some(TlsServerName(Some(sni))) = req.extensions().get::<TlsServerName>() {
+            if !host.eq_ignore_ascii_case(sni) {
+                return Ok(Response::builder()
+                    .status(StatusCode::MISDIRECTED_REQUEST)
+                    .header(header::CACHE_CONTROL, "no-store")
+                    .body(Body::from("TLS SNI does not match Host"))?);
+            }
+        }
         let routes = self.routes.load();
         let route = routes.iter().find(|entry| host_matches(&host, &entry.host));
 
@@ -2740,5 +2752,53 @@ mod tests {
 
         std::env::remove_var(env_key);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn tls_sni_mismatch_rejects_domain_fronting_with_421() {
+        let router = Router::new(ProxyConfig::default());
+        router.update_sites(vec![Site {
+            id: Default::default(),
+            domain: "thaladex.app".into(),
+            subdomain: "streamline".into(),
+            handler_type: "redirect".into(),
+            handler_config: serde_json::json!({"to": "https://example.org"}),
+            tls_enabled: true,
+            status: "active".into(),
+            exposure: SiteExposure::Lan,
+            mcp: None,
+            created_at: Default::default(),
+            updated_at: Default::default(),
+        }]);
+
+        // Domain fronting: SNI is mcp-streamline.thaladex.app, Host is streamline.thaladex.app
+        let fronted = Request::builder()
+            .uri("/")
+            .header(header::HOST, "streamline.thaladex.app")
+            .extension(axum::extract::ConnectInfo(
+                "127.0.0.1:40000".parse::<std::net::SocketAddr>().unwrap(),
+            ))
+            .extension(TlsServerName(Some("mcp-streamline.thaladex.app".into())))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            router.handle(fronted).await.unwrap().status(),
+            StatusCode::MISDIRECTED_REQUEST
+        );
+
+        // Matching SNI and Host from LAN succeeds
+        let matched = Request::builder()
+            .uri("/")
+            .header(header::HOST, "streamline.thaladex.app")
+            .extension(axum::extract::ConnectInfo(
+                "127.0.0.1:40000".parse::<std::net::SocketAddr>().unwrap(),
+            ))
+            .extension(TlsServerName(Some("streamline.thaladex.app".into())))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            router.handle(matched).await.unwrap().status(),
+            StatusCode::FOUND
+        );
     }
 }
