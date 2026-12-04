@@ -2,7 +2,7 @@
 compile_error!("test-seams is restricted to debug test builds");
 
 use anyhow::Result;
-use beacon_core::{AuditLog, OperationRecord, Site};
+use beacon_core::{AuditLog, McpPublishConfig, OperationRecord, Site, SiteExposure};
 use chrono::{DateTime, Utc};
 use sqlx_core::{pool::Pool, row::Row};
 use sqlx_postgres::{PgPoolOptions, Postgres};
@@ -156,7 +156,7 @@ impl Store {
         #[cfg(any(test, feature = "test-seams"))]
         self.test_visit(TestPoint::BeforeListSites).await?;
         let rows = sqlx_core::query::query(
-            "SELECT id, domain, subdomain, handler_type, handler_config, tls_enabled, status, created_at, updated_at FROM sites ORDER BY created_at DESC",
+            "SELECT id, domain, subdomain, handler_type, handler_config, tls_enabled, status, exposure, mcp_config, created_at, updated_at FROM sites ORDER BY created_at DESC",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -169,7 +169,7 @@ impl Store {
     pub async fn get_site(&self, subdomain: &str, domain: &str) -> Result<Option<Site>> {
         let keys = subdomain_keys(subdomain);
         let result = sqlx_core::query::query(
-            "SELECT id, domain, subdomain, handler_type, handler_config, tls_enabled, status, created_at, updated_at FROM sites WHERE domain = $1 AND subdomain = ANY($2) ORDER BY CASE subdomain WHEN '' THEN 0 WHEN '@' THEN 1 ELSE 2 END LIMIT 1",
+            "SELECT id, domain, subdomain, handler_type, handler_config, tls_enabled, status, exposure, mcp_config, created_at, updated_at FROM sites WHERE domain = $1 AND subdomain = ANY($2) ORDER BY CASE subdomain WHEN '' THEN 0 WHEN '@' THEN 1 ELSE 2 END LIMIT 1",
         )
         .bind(domain)
         .bind(&keys)
@@ -187,6 +187,32 @@ impl Store {
         handler_config: serde_json::Value,
         tls_enabled: bool,
     ) -> Result<Site> {
+        self.create_site_with_options(
+            domain,
+            subdomain,
+            handler_type,
+            handler_config,
+            tls_enabled,
+            SiteExposure::Lan,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_site_with_options(
+        &self,
+        domain: &str,
+        subdomain: &str,
+        handler_type: &str,
+        handler_config: serde_json::Value,
+        tls_enabled: bool,
+        exposure: SiteExposure,
+        mcp: Option<McpPublishConfig>,
+    ) -> Result<Site> {
+        if let Some(mcp_cfg) = &mcp {
+            mcp_cfg.validate(exposure)?;
+        }
         let id = Uuid::new_v4();
         let now = Utc::now();
         let subdomain = canonical_subdomain(subdomain);
@@ -195,9 +221,13 @@ impl Store {
                 "duplicate key value violates unique constraint \"sites_domain_canonical_sub\""
             );
         }
+        let mcp_json = mcp
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()?;
 
         sqlx_core::query::query(
-            "INSERT INTO sites (id, domain, subdomain, handler_type, handler_config, tls_enabled, status, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $7)",
+            "INSERT INTO sites (id, domain, subdomain, handler_type, handler_config, tls_enabled, status, exposure, mcp_config, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $9, $9)",
         )
         .bind(id)
         .bind(domain)
@@ -205,6 +235,8 @@ impl Store {
         .bind(handler_type)
         .bind(&handler_config)
         .bind(tls_enabled)
+        .bind(exposure.as_str())
+        .bind(&mcp_json)
         .bind(now)
         .execute(&self.pool)
         .await?;
@@ -217,6 +249,8 @@ impl Store {
             handler_config,
             tls_enabled,
             status: "active".to_string(),
+            exposure,
+            mcp,
             created_at: now,
             updated_at: now,
         })
@@ -232,15 +266,71 @@ impl Store {
         tls_enabled: Option<bool>,
         status: Option<&str>,
     ) -> Result<Option<Site>> {
+        self.update_site_with_options(
+            domain,
+            subdomain,
+            handler_type,
+            handler_config,
+            tls_enabled,
+            status,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Hot partial update including exposure and MCP config.
+    /// `mcp`: None leaves mcp_config unchanged; Some(None) clears it; Some(Some(cfg)) sets it.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_site_with_options(
+        &self,
+        domain: &str,
+        subdomain: &str,
+        handler_type: Option<&str>,
+        handler_config: Option<&serde_json::Value>,
+        tls_enabled: Option<bool>,
+        status: Option<&str>,
+        exposure: Option<SiteExposure>,
+        mcp: Option<Option<&McpPublishConfig>>,
+    ) -> Result<Option<Site>> {
         if let Some(site) = self.get_site(subdomain, domain).await? {
+            let effective_exposure = exposure.unwrap_or(site.exposure);
+            let effective_mcp = match mcp {
+                None => site.mcp.as_ref(),
+                Some(inner) => inner,
+            };
+            if let Some(mcp_cfg) = effective_mcp {
+                mcp_cfg.validate(effective_exposure)?;
+            }
+            let (update_mcp, mcp_json) = match mcp {
+                None => (false, None),
+                Some(None) => (true, None),
+                Some(Some(cfg)) => (true, Some(serde_json::to_value(cfg)?)),
+            };
             #[cfg(any(test, feature = "test-seams"))]
             self.test_visit(TestPoint::AfterSiteRead).await?;
             sqlx_core::query::query(
-                r#"UPDATE sites SET handler_type=COALESCE($1, handler_type), handler_config=COALESCE($2, handler_config), tls_enabled=COALESCE($3, tls_enabled), status=COALESCE($4, status), updated_at=NOW()
-                   WHERE domain=$5 AND subdomain=$6 RETURNING id"#,
+                r#"UPDATE sites SET
+                       handler_type=COALESCE($1, handler_type),
+                       handler_config=COALESCE($2, handler_config),
+                       tls_enabled=COALESCE($3, tls_enabled),
+                       status=COALESCE($4, status),
+                       exposure=COALESCE($5, exposure),
+                       mcp_config=CASE WHEN $6 THEN $7 ELSE mcp_config END,
+                       updated_at=NOW()
+                   WHERE domain=$8 AND subdomain=$9 RETURNING id"#,
             )
-            .bind(handler_type).bind(handler_config).bind(tls_enabled).bind(status).bind(domain).bind(&site.subdomain)
-            .fetch_optional(&self.pool).await?;
+            .bind(handler_type)
+            .bind(handler_config)
+            .bind(tls_enabled)
+            .bind(status)
+            .bind(exposure.map(|e| e.as_str()))
+            .bind(update_mcp)
+            .bind(&mcp_json)
+            .bind(domain)
+            .bind(&site.subdomain)
+            .fetch_optional(&self.pool)
+            .await?;
             #[cfg(any(test, feature = "test-seams"))]
             self.test_visit(TestPoint::BeforeSiteReread).await?;
             return self.get_site(subdomain, domain).await;
@@ -400,6 +490,9 @@ fn mode_str(m: beacon_forward::ForwardMode) -> &'static str {
 }
 
 fn map_site(row: sqlx_postgres::PgRow) -> Site {
+    let exposure_raw: String = row.try_get("exposure").unwrap_or_else(|_| "lan".to_string());
+    let mcp_raw: Option<serde_json::Value> = row.try_get("mcp_config").ok().flatten();
+    let mcp = mcp_raw.and_then(|v| serde_json::from_value::<McpPublishConfig>(v).ok());
     Site {
         id: row.get("id"),
         domain: row.get("domain"),
@@ -408,6 +501,8 @@ fn map_site(row: sqlx_postgres::PgRow) -> Site {
         handler_config: row.get("handler_config"),
         tls_enabled: row.get("tls_enabled"),
         status: row.get("status"),
+        exposure: SiteExposure::from_db(&exposure_raw),
+        mcp,
         created_at: row.get("created_at"),
         updated_at: row.get("updated_at"),
     }
@@ -492,6 +587,8 @@ fn migration_statements() -> Vec<&'static str> {
                 updated_at TIMESTAMPTZ DEFAULT NOW(),
                 UNIQUE(domain, subdomain)
             )"#,
+        "ALTER TABLE sites ADD COLUMN IF NOT EXISTS exposure TEXT NOT NULL DEFAULT 'lan'",
+        "ALTER TABLE sites ADD COLUMN IF NOT EXISTS mcp_config JSONB",
         r#"CREATE TABLE IF NOT EXISTS certificates (
                 id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
                 domain TEXT UNIQUE NOT NULL,

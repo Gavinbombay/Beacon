@@ -15,6 +15,8 @@ pub struct BeaconConfig {
     #[serde(default)]
     pub sso: SsoConfig,
     #[serde(default)]
+    pub oauth: OAuthConfig,
+    #[serde(default)]
     pub sites: Vec<SiteConfig>,
     #[serde(default)]
     pub domains: Vec<DomainConfig>,
@@ -328,6 +330,59 @@ impl SsoConfig {
     }
 }
 
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OAuthConfig {
+    pub enabled: bool,
+    pub signing_secret: Option<String>,
+    pub access_token_ttl_seconds: u64,
+    pub refresh_token_ttl_seconds: u64,
+    pub auth_code_ttl_seconds: u64,
+    pub max_registered_clients: usize,
+}
+
+impl Default for OAuthConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            signing_secret: None,
+            access_token_ttl_seconds: 3600,
+            refresh_token_ttl_seconds: 2592000,
+            auth_code_ttl_seconds: 120,
+            max_registered_clients: 256,
+        }
+    }
+}
+
+impl OAuthConfig {
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.signing_secret
+                .as_ref()
+                .is_none_or(|value| !value.trim().is_empty()),
+            "oauth.signing_secret must be nonempty when provided"
+        );
+        anyhow::ensure!(
+            self.access_token_ttl_seconds > 0,
+            "oauth.access_token_ttl_seconds must be positive"
+        );
+        anyhow::ensure!(
+            self.refresh_token_ttl_seconds > 0,
+            "oauth.refresh_token_ttl_seconds must be positive"
+        );
+        anyhow::ensure!(
+            self.auth_code_ttl_seconds > 0,
+            "oauth.auth_code_ttl_seconds must be positive"
+        );
+        anyhow::ensure!(
+            self.max_registered_clients > 0,
+            "oauth.max_registered_clients must be positive"
+        );
+        Ok(())
+    }
+}
+
 pub fn is_dns_name(name: &str) -> bool {
     name.len() <= 253
         && name.contains('.')
@@ -447,6 +502,7 @@ impl BeaconConfig {
             );
         }
         config.sso.validate(config.auth.enabled)?;
+        config.oauth.validate()?;
         config.tls.validate_handshake_limits()?;
         Ok(config)
     }
@@ -476,6 +532,7 @@ redacted_debug!(
     StoreConfig,
     AuthConfig,
     SsoConfig,
+    OAuthConfig,
     TlsConfig,
     HandlerConfig
 );
@@ -570,6 +627,28 @@ mod config_tests {
                 "{field}"
             );
         }
+    }
+
+
+    #[test]
+    fn oauth_config_defaults_and_redacts_secret() {
+        let value = valid();
+        let config = BeaconConfig::from_json(&value.to_string()).unwrap();
+        assert!(!config.oauth.enabled);
+        assert_eq!(config.oauth.access_token_ttl_seconds, 3600);
+        assert_eq!(config.oauth.refresh_token_ttl_seconds, 2592000);
+        assert_eq!(config.oauth.auth_code_ttl_seconds, 120);
+        assert_eq!(config.oauth.max_registered_clients, 256);
+        assert!(config.oauth.signing_secret.is_none());
+
+        let marker = uuid::Uuid::new_v4().to_string();
+        assert_redacted(
+            OAuthConfig {
+                signing_secret: Some(marker.clone()),
+                ..Default::default()
+            },
+            &marker,
+        );
     }
 
     #[test]

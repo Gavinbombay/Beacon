@@ -88,7 +88,13 @@ async fn main() -> Result<()> {
     let dns = provider(config.dns.clone())?;
     let auth = Arc::new(AuthManager::new(config.auth.clone()));
     let http_router = Arc::new(
-        Router::new(config.proxy.clone()).with_sso(config.sso.clone(), Arc::clone(&auth))?,
+        Router::new(config.proxy.clone())
+            .with_sso(config.sso.clone(), Arc::clone(&auth))?
+            .with_oauth(
+                config.oauth.clone(),
+                Arc::clone(&auth),
+                config.sso.signing_secret.clone(),
+            )?,
     );
     #[cfg(feature = "game_forward")]
     let forwards = ForwardManager::new_shared();

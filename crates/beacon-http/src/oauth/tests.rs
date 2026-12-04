@@ -1,0 +1,672 @@
+use super::*;
+use axum::{
+    body::{to_bytes, Body},
+    extract::ConnectInfo,
+    http::{header, Request, StatusCode},
+};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use beacon_core::{AuthConfig, AuthManager, OAuthConfig};
+use ring::digest;
+use serde_json::{json, Value};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use url::Url;
+
+struct MockSso {
+    subject: Option<String>,
+}
+
+impl SessionVerifier for MockSso {
+    fn verify_session(&self, headers: &HeaderMap) -> Option<String> {
+        if headers
+            .get(header::COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|c| c.contains("beacon_sso=valid"))
+        {
+            self.subject.clone()
+        } else {
+            None
+        }
+    }
+
+    fn login_redirect_url(&self, next_url: &str) -> Option<String> {
+        let encoded = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("next", next_url)
+            .finish();
+        Some(format!("https://auth.thaladex.app/login?{encoded}"))
+    }
+}
+
+fn test_provider(max_clients: usize, sso: Option<Arc<dyn SessionVerifier>>) -> OAuthProvider {
+    let auth = Arc::new(AuthManager::new(AuthConfig::default()));
+    let config = OAuthConfig {
+        enabled: true,
+        signing_secret: Some("unit-test-oauth-secret-material-32bytes".to_string()),
+        access_token_ttl_seconds: 3600,
+        refresh_token_ttl_seconds: 86400,
+        auth_code_ttl_seconds: 120,
+        max_registered_clients: max_clients,
+    };
+    OAuthProvider::new(config, auth, sso).expect("provider should build")
+}
+
+fn s256_challenge(verifier: &str) -> String {
+    URL_SAFE_NO_PAD.encode(digest::digest(&digest::SHA256, verifier.as_bytes()))
+}
+
+async fn read_json(resp: Response) -> Value {
+    let bytes = to_bytes(resp.into_body(), 1024 * 1024).await.unwrap();
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+fn extract_csrf_from_html(html: &str) -> String {
+    let marker = r#"name="csrf_token" value=""#;
+    let start = html.find(marker).expect("csrf_token input present") + marker.len();
+    let end = html[start..].find('"').expect("closing quote");
+    html[start..start + end].to_string()
+}
+
+fn extract_csrf_cookie(resp: &Response) -> String {
+    for val in resp.headers().get_all(header::SET_COOKIE) {
+        let s = val.to_str().unwrap();
+        if let Some(rest) = s.strip_prefix("beacon_oauth_csrf=") {
+            return rest.split(';').next().unwrap().to_string();
+        }
+    }
+    panic!("missing beacon_oauth_csrf Set-Cookie header");
+}
+
+async fn register_client(provider: &OAuthProvider, redirect_uri: &str) -> String {
+    let mut req = Request::builder()
+        .method("POST")
+        .uri("/oauth/register")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "client_name": "Gemini Custom App",
+                "redirect_uris": [redirect_uri]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    req.extensions_mut().insert(ConnectInfo(SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)),
+        40000,
+    )));
+    let resp = provider
+        .handle(req, "mcp-streamline.thaladex.app", "/mcp")
+        .await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let body = read_json(resp).await;
+    body["client_id"].as_str().unwrap().to_string()
+}
+
+async fn approve_and_get_code(
+    provider: &OAuthProvider,
+    client_id: &str,
+    redirect_uri: &str,
+    challenge: &str,
+    state: &str,
+) -> String {
+    let query = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("response_type", "code")
+        .append_pair("client_id", client_id)
+        .append_pair("redirect_uri", redirect_uri)
+        .append_pair("code_challenge", challenge)
+        .append_pair("code_challenge_method", "S256")
+        .append_pair("state", state)
+        .append_pair("scope", "mcp")
+        .append_pair("resource", "https://mcp-streamline.thaladex.app/mcp")
+        .finish();
+
+    let get_req = Request::builder()
+        .method("GET")
+        .uri(format!("/oauth/authorize?{query}"))
+        .header(header::COOKIE, "beacon_sso=valid")
+        .body(Body::empty())
+        .unwrap();
+    let get_resp = provider
+        .handle(get_req, "mcp-streamline.thaladex.app", "/mcp")
+        .await;
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    let csrf_cookie = extract_csrf_cookie(&get_resp);
+    let html_bytes = to_bytes(get_resp.into_body(), 1024 * 1024).await.unwrap();
+    let html = std::str::from_utf8(&html_bytes).unwrap();
+    let csrf_form = extract_csrf_from_html(html);
+    assert_eq!(csrf_cookie, csrf_form);
+
+    let form_body = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("csrf_token", &csrf_form)
+        .append_pair("decision", "approve")
+        .finish();
+    let post_req = Request::builder()
+        .method("POST")
+        .uri("/oauth/authorize")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header(header::ORIGIN, "https://mcp-streamline.thaladex.app")
+        .header("sec-fetch-site", "same-origin")
+        .header(
+            header::COOKIE,
+            format!("beacon_sso=valid; beacon_oauth_csrf={csrf_cookie}"),
+        )
+        .body(Body::from(form_body))
+        .unwrap();
+    let post_resp = provider
+        .handle(post_req, "mcp-streamline.thaladex.app", "/mcp")
+        .await;
+    assert_eq!(post_resp.status(), StatusCode::FOUND);
+    let location = post_resp
+        .headers()
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let parsed = Url::parse(location).unwrap();
+    let mut code = None;
+    let mut got_state = None;
+    for (k, v) in parsed.query_pairs() {
+        if k == "code" {
+            code = Some(v.into_owned());
+        } else if k == "state" {
+            got_state = Some(v.into_owned());
+        }
+    }
+    assert_eq!(got_state.as_deref(), Some(state));
+    code.expect("authorization code present in redirect")
+}
+
+#[test]
+fn oauth_path_matching_and_www_authenticate() {
+    assert!(OAuthProvider::is_oauth_path(
+        "/.well-known/oauth-protected-resource"
+    ));
+    assert!(OAuthProvider::is_oauth_path(
+        "/.well-known/oauth-protected-resource/mcp"
+    ));
+    assert!(OAuthProvider::is_oauth_path(
+        "/.well-known/oauth-authorization-server"
+    ));
+    assert!(OAuthProvider::is_oauth_path("/oauth/register"));
+    assert!(OAuthProvider::is_oauth_path("/oauth/authorize"));
+    assert!(OAuthProvider::is_oauth_path("/oauth/token"));
+
+    assert!(!OAuthProvider::is_oauth_path("/mcp"));
+    assert!(!OAuthProvider::is_oauth_path("/oauth/unknown"));
+    assert!(!OAuthProvider::is_oauth_path(
+        "/.well-known/oauth-protected-resource/../secret"
+    ));
+
+    assert_eq!(
+        OAuthProvider::www_authenticate_header("MCP-Streamline.Thaladex.App."),
+        r#"Bearer resource_metadata="https://mcp-streamline.thaladex.app/.well-known/oauth-protected-resource""#
+    );
+}
+
+#[tokio::test]
+async fn discovery_metadata_endpoints() {
+    let provider = test_provider(16, None);
+
+    for path in [
+        "/.well-known/oauth-protected-resource",
+        "/.well-known/oauth-protected-resource/mcp",
+    ] {
+        let req = Request::builder().method("GET").uri(path).body(Body::empty()).unwrap();
+        let resp = provider
+            .handle(req, "mcp-streamline.thaladex.app", "/mcp")
+            .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(header::CACHE_CONTROL).unwrap(),
+            "no-store"
+        );
+        let body = read_json(resp).await;
+        assert_eq!(body["resource"], "https://mcp-streamline.thaladex.app/mcp");
+        assert_eq!(
+            body["authorization_servers"],
+            json!(["https://mcp-streamline.thaladex.app"])
+        );
+    }
+
+    let req = Request::builder()
+        .method("GET")
+        .uri("/.well-known/oauth-authorization-server")
+        .body(Body::empty())
+        .unwrap();
+    let resp = provider
+        .handle(req, "mcp-streamline.thaladex.app", "/mcp")
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = read_json(resp).await;
+    assert_eq!(body["issuer"], "https://mcp-streamline.thaladex.app");
+    assert_eq!(
+        body["authorization_endpoint"],
+        "https://mcp-streamline.thaladex.app/oauth/authorize"
+    );
+    assert_eq!(
+        body["token_endpoint"],
+        "https://mcp-streamline.thaladex.app/oauth/token"
+    );
+    assert_eq!(
+        body["registration_endpoint"],
+        "https://mcp-streamline.thaladex.app/oauth/register"
+    );
+    assert_eq!(body["code_challenge_methods_supported"], json!(["S256"]));
+}
+
+#[tokio::test]
+async fn dcr_validates_redirect_uris_and_capacity() {
+    let provider = test_provider(2, None);
+
+    let invalid_uris = [
+        "http://example.com/cb",
+        "https://10.0.0.1/cb",
+        "https://192.168.1.10/cb",
+        "https://169.254.169.254/cb",
+        "https://100.64.0.1/cb",
+        "https://[fd00::1]/cb",
+        "https://[::ffff:10.0.0.1]/cb",
+        "https://client.example.com/cb#frag",
+        "https://user:pass@client.example.com/cb",
+        "https://*.example.com/cb",
+        "https://router.local/cb",
+        "javascript:alert(1)",
+    ];
+    for uri in invalid_uris {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/oauth/register")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(json!({ "redirect_uris": [uri] }).to_string()))
+            .unwrap();
+        let resp = provider
+            .handle(req, "mcp-streamline.thaladex.app", "/mcp")
+            .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "expected rejection for redirect_uri: {uri}"
+        );
+    }
+
+    // Valid HTTPS public domain + loopback HTTP URIs succeed.
+    let _c1 = register_client(&provider, "https://gemini.google.com/oauth/callback").await;
+    let _c2 = register_client(&provider, "http://127.0.0.1:8765/callback").await;
+
+    // Third registration hits max_registered_clients=2.
+    let req = Request::builder()
+        .method("POST")
+        .uri("/oauth/register")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({ "redirect_uris": ["http://localhost:3000/cb"] }).to_string(),
+        ))
+        .unwrap();
+    let resp = provider
+        .handle(req, "mcp-streamline.thaladex.app", "/mcp")
+        .await;
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn authorize_security_checks_and_login_redirect() {
+    let sso = Arc::new(MockSso {
+        subject: Some("scott".to_string()),
+    });
+    let provider = test_provider(16, Some(sso));
+    let redirect_uri = "https://gemini.google.com/oauth/callback";
+    let client_id = register_client(&provider, redirect_uri).await;
+    let challenge = s256_challenge("a-sufficiently-long-pkce-code-verifier-string-123456");
+
+    // 1. Unknown client_id returns 400 directly (never redirects).
+    let req = Request::builder()
+        .method("GET")
+        .uri("/oauth/authorize?response_type=code&client_id=unknown&redirect_uri=https://evil.example.com/cb")
+        .body(Body::empty())
+        .unwrap();
+    let resp = provider
+        .handle(req, "mcp-streamline.thaladex.app", "/mcp")
+        .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert!(resp.headers().get(header::LOCATION).is_none());
+
+    // 2. Unregistered redirect_uri returns 400 directly (never redirects).
+    let req = Request::builder()
+        .method("GET")
+        .uri(format!(
+            "/oauth/authorize?response_type=code&client_id={client_id}&redirect_uri=https://evil.example.com/cb"
+        ))
+        .body(Body::empty())
+        .unwrap();
+    let resp = provider
+        .handle(req, "mcp-streamline.thaladex.app", "/mcp")
+        .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert!(resp.headers().get(header::LOCATION).is_none());
+
+    // 3. PKCE plain method rejected BEFORE login redirect.
+    let q_plain = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("response_type", "code")
+        .append_pair("client_id", &client_id)
+        .append_pair("redirect_uri", redirect_uri)
+        .append_pair("code_challenge", &challenge)
+        .append_pair("code_challenge_method", "plain")
+        .finish();
+    let req = Request::builder()
+        .method("GET")
+        .uri(format!("/oauth/authorize?{q_plain}"))
+        .body(Body::empty())
+        .unwrap();
+    let resp = provider
+        .handle(req, "mcp-streamline.thaladex.app", "/mcp")
+        .await;
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    let loc = resp.headers().get(header::LOCATION).unwrap().to_str().unwrap();
+    assert!(loc.starts_with(redirect_uri));
+    assert!(loc.contains("error=invalid_request"));
+
+    // 4. Valid params without SSO cookie redirect to auth.thaladex.app/login.
+    let q_ok = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("response_type", "code")
+        .append_pair("client_id", &client_id)
+        .append_pair("redirect_uri", redirect_uri)
+        .append_pair("code_challenge", &challenge)
+        .append_pair("code_challenge_method", "S256")
+        .finish();
+    let req = Request::builder()
+        .method("GET")
+        .uri(format!("/oauth/authorize?{q_ok}"))
+        .body(Body::empty())
+        .unwrap();
+    let resp = provider
+        .handle(req, "mcp-streamline.thaladex.app", "/mcp")
+        .await;
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    let loc = resp.headers().get(header::LOCATION).unwrap().to_str().unwrap();
+    assert!(loc.starts_with("https://auth.thaladex.app/login?next="));
+
+    // 5. Authenticated GET renders consent screen with security headers and CSRF cookie.
+    let req = Request::builder()
+        .method("GET")
+        .uri(format!("/oauth/authorize?{q_ok}"))
+        .header(header::COOKIE, "beacon_sso=valid")
+        .body(Body::empty())
+        .unwrap();
+    let resp = provider
+        .handle(req, "mcp-streamline.thaladex.app", "/mcp")
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers().get(header::CACHE_CONTROL).unwrap(),
+        "no-store"
+    );
+    let csp = resp
+        .headers()
+        .get(header::CONTENT_SECURITY_POLICY)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(csp.contains("frame-ancestors 'none'"));
+    let csrf_cookie = extract_csrf_cookie(&resp);
+    let html = String::from_utf8(to_bytes(resp.into_body(), 1024 * 1024).await.unwrap().to_vec())
+        .unwrap();
+    assert!(html.contains("Gemini Custom App"));
+    assert!(html.contains("https://mcp-streamline.thaladex.app/mcp"));
+
+    // 6. POST with wrong CSRF cookie fails 400.
+    let form = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("csrf_token", &csrf_cookie)
+        .append_pair("decision", "approve")
+        .finish();
+    let req = Request::builder()
+        .method("POST")
+        .uri("/oauth/authorize")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header(header::ORIGIN, "https://mcp-streamline.thaladex.app")
+        .header("sec-fetch-site", "same-origin")
+        .header(
+            header::COOKIE,
+            "beacon_sso=valid; beacon_oauth_csrf=wrong-cookie-value",
+        )
+        .body(Body::from(form))
+        .unwrap();
+    let resp = provider
+        .handle(req, "mcp-streamline.thaladex.app", "/mcp")
+        .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn happy_path_token_issuance_verification_pkce_replay_and_rotation() {
+    let sso = Arc::new(MockSso {
+        subject: Some("scott".to_string()),
+    });
+    let provider = test_provider(16, Some(sso));
+    let redirect_uri = "https://gemini.google.com/oauth/callback";
+    let client_id = register_client(&provider, redirect_uri).await;
+    let verifier = "pkce-verifier-value-with-plenty-of-entropy-0123456789abcdef";
+    let challenge = s256_challenge(verifier);
+
+    let code = approve_and_get_code(&provider, &client_id, redirect_uri, &challenge, "st1").await;
+
+    // 1. Wrong PKCE verifier fails without consuming the code.
+    let bad_pkce_body = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("grant_type", "authorization_code")
+        .append_pair("client_id", &client_id)
+        .append_pair("redirect_uri", redirect_uri)
+        .append_pair("code", &code)
+        .append_pair(
+            "code_verifier",
+            "wrong-verifier-value-with-plenty-of-entropy-0123456789abcdef",
+        )
+        .finish();
+    let req = Request::builder()
+        .method("POST")
+        .uri("/oauth/token")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from(bad_pkce_body))
+        .unwrap();
+    let resp = provider
+        .handle(req, "mcp-streamline.thaladex.app", "/mcp")
+        .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let err = read_json(resp).await;
+    assert_eq!(err["error"], "invalid_grant");
+
+    // 2. Valid PKCE exchange succeeds.
+    let good_body = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("grant_type", "authorization_code")
+        .append_pair("client_id", &client_id)
+        .append_pair("redirect_uri", redirect_uri)
+        .append_pair("code", &code)
+        .append_pair("code_verifier", verifier)
+        .finish();
+    let req = Request::builder()
+        .method("POST")
+        .uri("/oauth/token")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from(good_body.clone()))
+        .unwrap();
+    let resp = provider
+        .handle(req, "mcp-streamline.thaladex.app", "/mcp")
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers().get(header::CACHE_CONTROL).unwrap(),
+        "no-store"
+    );
+    let tok = read_json(resp).await;
+    let access_token = tok["access_token"].as_str().unwrap().to_string();
+    let refresh_token_1 = tok["refresh_token"].as_str().unwrap().to_string();
+    assert_eq!(tok["token_type"], "Bearer");
+
+    // 3. Verify bearer succeeds for exact resource and fails for wrong audience.
+    let principal = provider
+        .verify_mcp_bearer(&access_token, "https://mcp-streamline.thaladex.app/mcp")
+        .expect("bearer should verify");
+    assert_eq!(principal.subject, "scott");
+    assert_eq!(principal.client_id, client_id);
+    assert_eq!(
+        principal.resource,
+        "https://mcp-streamline.thaladex.app/mcp"
+    );
+    assert_eq!(principal.scope, "mcp");
+
+    assert_eq!(
+        provider.verify_mcp_bearer(&access_token, "https://other.thaladex.app/mcp"),
+        Err(AuthError::WrongAudience)
+    );
+    assert_eq!(
+        provider.verify_mcp_bearer(&access_token, "https://mcp-streamline.thaladex.app/other"),
+        Err(AuthError::WrongAudience)
+    );
+
+    // 4. Refresh token rotation issues a new pair.
+    let rt_body = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("grant_type", "refresh_token")
+        .append_pair("client_id", &client_id)
+        .append_pair("refresh_token", &refresh_token_1)
+        .finish();
+    let req = Request::builder()
+        .method("POST")
+        .uri("/oauth/token")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from(rt_body.clone()))
+        .unwrap();
+    let resp = provider
+        .handle(req, "mcp-streamline.thaladex.app", "/mcp")
+        .await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let tok2 = read_json(resp).await;
+    let access_token_2 = tok2["access_token"].as_str().unwrap().to_string();
+    let refresh_token_2 = tok2["refresh_token"].as_str().unwrap().to_string();
+    assert_ne!(refresh_token_1, refresh_token_2);
+    assert!(provider
+        .verify_mcp_bearer(&access_token_2, "https://mcp-streamline.thaladex.app/mcp")
+        .is_ok());
+
+    // 5. Replaying refresh_token_1 fails AND revokes the entire token family.
+    let req = Request::builder()
+        .method("POST")
+        .uri("/oauth/token")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from(rt_body))
+        .unwrap();
+    let resp = provider
+        .handle(req, "mcp-streamline.thaladex.app", "/mcp")
+        .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        provider.verify_mcp_bearer(&access_token_2, "https://mcp-streamline.thaladex.app/mcp"),
+        Err(AuthError::Revoked)
+    );
+
+    // 6. Replaying the authorization code fails with invalid_grant.
+    let req = Request::builder()
+        .method("POST")
+        .uri("/oauth/token")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from(good_body))
+        .unwrap();
+    let resp = provider
+        .handle(req, "mcp-streamline.thaladex.app", "/mcp")
+        .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn expired_auth_code_and_bearer_error_variants() {
+    let sso = Arc::new(MockSso {
+        subject: Some("scott".to_string()),
+    });
+    let provider = test_provider(16, Some(sso));
+    let redirect_uri = "https://gemini.google.com/oauth/callback";
+    let client_id = register_client(&provider, redirect_uri).await;
+    let verifier = "pkce-verifier-expired-code-test-0123456789abcdef0123456789";
+    let challenge = s256_challenge(verifier);
+
+    let code = approve_and_get_code(&provider, &client_id, redirect_uri, &challenge, "st2").await;
+
+    // Force code expiration in state.
+    {
+        let mut state = provider.state.write().unwrap();
+        let hash = sha256_bytes(code.as_bytes());
+        state.auth_codes.get_mut(&hash).unwrap().exp = now_seconds().saturating_sub(5);
+    }
+
+    let body = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("grant_type", "authorization_code")
+        .append_pair("client_id", &client_id)
+        .append_pair("redirect_uri", redirect_uri)
+        .append_pair("code", &code)
+        .append_pair("code_verifier", verifier)
+        .finish();
+    let req = Request::builder()
+        .method("POST")
+        .uri("/oauth/token")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from(body))
+        .unwrap();
+    let resp = provider
+        .handle(req, "mcp-streamline.thaladex.app", "/mcp")
+        .await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // Bearer error variants.
+    assert_eq!(
+        provider.verify_mcp_bearer("", "https://mcp-streamline.thaladex.app/mcp"),
+        Err(AuthError::MissingToken)
+    );
+    assert_eq!(
+        provider.verify_mcp_bearer("not-a-valid-token", "https://mcp-streamline.thaladex.app/mcp"),
+        Err(AuthError::InvalidFormat)
+    );
+
+    let expired_claims = AccessTokenClaims {
+        iss: "https://mcp-streamline.thaladex.app".into(),
+        sub: "scott".into(),
+        aud: "https://mcp-streamline.thaladex.app/mcp".into(),
+        client_id: client_id.clone(),
+        scope: "mcp".into(),
+        iat: now_seconds().saturating_sub(4000),
+        exp: now_seconds().saturating_sub(10),
+        jti: Uuid::new_v4(),
+    };
+    let expired_token = provider.sign_access_token(&expired_claims).unwrap();
+    assert_eq!(
+        provider.verify_mcp_bearer(&expired_token, "https://mcp-streamline.thaladex.app/mcp"),
+        Err(AuthError::Expired)
+    );
+
+    // Tampered signature fails with InvalidSignature.
+    let mut parts: Vec<&str> = expired_token.split('.').collect();
+    let bad_sig = URL_SAFE_NO_PAD.encode([0u8; 32]);
+    parts[2] = &bad_sig;
+    let tampered = parts.join(".");
+    assert_eq!(
+        provider.verify_mcp_bearer(&tampered, "https://mcp-streamline.thaladex.app/mcp"),
+        Err(AuthError::InvalidSignature)
+    );
+
+    // Domain separation check: token signed with raw secret (without domain prefix) is rejected.
+    let raw_key = hmac::Key::new(
+        hmac::HMAC_SHA256,
+        b"unit-test-oauth-secret-material-32bytes",
+    );
+    let fresh_claims = AccessTokenClaims {
+        iss: "https://mcp-streamline.thaladex.app".into(),
+        sub: "scott".into(),
+        aud: "https://mcp-streamline.thaladex.app/mcp".into(),
+        client_id,
+        scope: "mcp".into(),
+        iat: now_seconds(),
+        exp: now_seconds() + 3600,
+        jti: Uuid::new_v4(),
+    };
+    let payload_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&fresh_claims).unwrap());
+    let signing_input = format!("{TOKEN_VERSION}.{payload_b64}");
+    let raw_sig = hmac::sign(&raw_key, signing_input.as_bytes());
+    let forged = format!("{signing_input}.{}", URL_SAFE_NO_PAD.encode(raw_sig.as_ref()));
+    assert_eq!(
+        provider.verify_mcp_bearer(&forged, "https://mcp-streamline.thaladex.app/mcp"),
+        Err(AuthError::InvalidSignature)
+    );
+}

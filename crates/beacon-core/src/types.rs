@@ -2,6 +2,103 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SiteExposure {
+    #[default]
+    Lan,
+    Public,
+}
+
+impl SiteExposure {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SiteExposure::Lan => "lan",
+            SiteExposure::Public => "public",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Self {
+        if s.trim().eq_ignore_ascii_case("public") {
+            SiteExposure::Public
+        } else {
+            SiteExposure::Lan
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpPublishConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_mcp_path")]
+    pub path: String,
+    #[serde(default = "default_true")]
+    pub require_oauth: bool,
+    #[serde(default)]
+    pub allowed_tools: Option<Vec<String>>,
+    #[serde(default)]
+    pub upstream_bearer_env: Option<String>,
+}
+
+fn default_mcp_path() -> String {
+    "/mcp".to_string()
+}
+
+impl Default for McpPublishConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            path: default_mcp_path(),
+            require_oauth: true,
+            allowed_tools: None,
+            upstream_bearer_env: None,
+        }
+    }
+}
+
+impl McpPublishConfig {
+    pub fn validate(&self, exposure: SiteExposure) -> anyhow::Result<()> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if exposure == SiteExposure::Public {
+            anyhow::ensure!(
+                self.require_oauth,
+                "public MCP sites must have require_oauth enabled"
+            );
+        }
+        anyhow::ensure!(
+            self.path.starts_with('/')
+                && !self.path.contains("..")
+                && !self.path.contains('\\')
+                && !self
+                    .path
+                    .bytes()
+                    .any(|b| b.is_ascii_whitespace() || b.is_ascii_control()),
+            "mcp.path must start with '/' and must not contain '..', '\\', or whitespace"
+        );
+        if let Some(env_var) = &self.upstream_bearer_env {
+            const PREFIX: &str = "BEACON_MCP_UPSTREAM_";
+            anyhow::ensure!(
+                env_var.starts_with(PREFIX)
+                    && env_var.len() > PREFIX.len()
+                    && env_var
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'),
+                "mcp.upstream_bearer_env must start with BEACON_MCP_UPSTREAM_ and contain only [A-Z0-9_]"
+            );
+        }
+        if let Some(tools) = &self.allowed_tools {
+            anyhow::ensure!(
+                tools.iter().all(|t| !t.trim().is_empty()),
+                "mcp.allowed_tools must not contain empty tool names"
+            );
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Site {
     pub id: Uuid,
@@ -11,6 +108,10 @@ pub struct Site {
     pub handler_config: serde_json::Value,
     pub tls_enabled: bool,
     pub status: String,
+    #[serde(default)]
+    pub exposure: SiteExposure,
+    #[serde(default)]
+    pub mcp: Option<McpPublishConfig>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -145,6 +246,8 @@ mod tests {
             handler_config: serde_json::json!({}),
             tls_enabled: true,
             status: "active".into(),
+            exposure: SiteExposure::Lan,
+            mcp: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }
@@ -157,5 +260,49 @@ mod tests {
         assert_eq!(site("_").full_domain(), "example.com");
         assert_eq!(site(" app ").full_domain(), "app.example.com");
         assert_eq!(site("").url(), "https://example.com");
+    }
+
+    #[test]
+    fn site_exposure_defaults_and_fails_closed() {
+        assert_eq!(SiteExposure::default(), SiteExposure::Lan);
+        assert_eq!(SiteExposure::from_db("public"), SiteExposure::Public);
+        assert_eq!(SiteExposure::from_db("PUBLIC"), SiteExposure::Public);
+        assert_eq!(SiteExposure::from_db("lan"), SiteExposure::Lan);
+        assert_eq!(SiteExposure::from_db("unknown"), SiteExposure::Lan);
+        assert_eq!(SiteExposure::from_db(""), SiteExposure::Lan);
+    }
+
+    #[test]
+    fn mcp_publish_config_validation() {
+        let mut cfg = McpPublishConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        assert_eq!(cfg.path, "/mcp");
+        assert!(cfg.require_oauth);
+        assert!(cfg.validate(SiteExposure::Public).is_ok());
+
+        cfg.require_oauth = false;
+        assert!(cfg.validate(SiteExposure::Public).is_err());
+        assert!(cfg.validate(SiteExposure::Lan).is_ok());
+
+        cfg.require_oauth = true;
+        for bad_path in ["mcp", "/../mcp", "/mcp\\x", "/mcp bad"] {
+            cfg.path = bad_path.to_string();
+            assert!(cfg.validate(SiteExposure::Public).is_err(), "{bad_path}");
+        }
+        cfg.path = "/mcp".to_string();
+
+        for bad_env in [
+            "OPENAI_API_KEY",
+            "BEACON_MCP_UPSTREAM_",
+            "BEACON_MCP_UPSTREAM_lower",
+            "BEACON_MCP_UPSTREAM_A-B",
+        ] {
+            cfg.upstream_bearer_env = Some(bad_env.to_string());
+            assert!(cfg.validate(SiteExposure::Public).is_err(), "{bad_env}");
+        }
+        cfg.upstream_bearer_env = Some("BEACON_MCP_UPSTREAM_STREAMLINE".to_string());
+        assert!(cfg.validate(SiteExposure::Public).is_ok());
     }
 }

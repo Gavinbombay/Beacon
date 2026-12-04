@@ -115,6 +115,18 @@ impl Sso {
             .eq_ignore_ascii_case(&self.config.portal_host)
     }
 
+    pub(crate) fn verify_session_subject(&self, headers: &HeaderMap) -> Option<String> {
+        self.session(headers).map(|session| session.sub)
+    }
+
+    pub(crate) fn login_redirect_for(&self, next_url: &str) -> Option<String> {
+        let next = self.safe_next(Some(next_url))?;
+        let query = form_urlencoded::Serializer::new(String::new())
+            .append_pair("next", &next)
+            .finish();
+        Some(format!("{}?{query}", self.login_url))
+    }
+
     pub(super) fn gate(
         &self,
         req: &mut Request,

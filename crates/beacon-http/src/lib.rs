@@ -7,7 +7,7 @@ use axum::{
     response::Response,
 };
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use beacon_core::{AuthManager, ProxyConfig, Site, SsoConfig};
+use beacon_core::{AuthManager, McpPublishConfig, OAuthConfig, ProxyConfig, Site, SiteExposure, SsoConfig};
 use futures_util::{SinkExt, StreamExt, TryStreamExt};
 use hyper_util::rt::TokioIo;
 use serde::Serialize;
@@ -31,7 +31,19 @@ use tokio_tungstenite::{
 };
 
 mod https;
+mod mcp;
+mod oauth;
 mod sso;
+
+impl oauth::SessionVerifier for sso::Sso {
+    fn verify_session(&self, headers: &HeaderMap) -> Option<String> {
+        self.verify_session_subject(headers)
+    }
+
+    fn login_redirect_url(&self, next_url: &str) -> Option<String> {
+        self.login_redirect_for(next_url)
+    }
+}
 
 pub use https::serve_https;
 
@@ -104,6 +116,8 @@ enum MatchKind {
 #[derive(Serialize)]
 struct RouteEntry {
     host: String,
+    exposure: SiteExposure,
+    mcp: Option<McpPublishConfig>,
     websocket_allowed_origins: Option<Vec<String>>,
     handler: Handler,
 }
@@ -121,6 +135,7 @@ pub struct Router {
     circuits: Arc<RwLock<HashMap<String, UpstreamState>>>,
     proxy: ProxyConfig,
     sso: Option<Arc<sso::Sso>>,
+    oauth: Option<Arc<oauth::OAuthProvider>>,
     metrics_enabled: bool,
     requests: Arc<AtomicU64>,
 }
@@ -144,6 +159,7 @@ impl Router {
             circuits: Arc::new(RwLock::new(HashMap::new())),
             proxy,
             sso: None,
+            oauth: None,
             metrics_enabled: std::env::var("BEACON_METRICS")
                 .map(|v| v == "true")
                 .unwrap_or(false),
@@ -154,6 +170,25 @@ impl Router {
     pub fn with_sso(mut self, config: SsoConfig, auth: Arc<AuthManager>) -> Result<Self> {
         if config.enabled {
             self.sso = Some(Arc::new(sso::Sso::new(config, auth)?));
+        }
+        Ok(self)
+    }
+
+    pub fn with_oauth(
+        mut self,
+        mut config: OAuthConfig,
+        auth: Arc<AuthManager>,
+        sso_signing_secret: Option<String>,
+    ) -> Result<Self> {
+        if config.enabled || self.sso.is_some() {
+            if config.signing_secret.is_none() {
+                config.signing_secret = sso_signing_secret;
+            }
+            let verifier = self
+                .sso
+                .clone()
+                .map(|s| s as Arc<dyn oauth::SessionVerifier>);
+            self.oauth = Some(Arc::new(oauth::OAuthProvider::new(config, auth, verifier)?));
         }
         Ok(self)
     }
@@ -237,6 +272,8 @@ impl Router {
                 };
                 RouteEntry {
                     host: site.full_domain(),
+                    exposure: site.exposure,
+                    mcp: site.mcp.clone(),
                     websocket_allowed_origins: site
                         .handler_config
                         .get("websocket_allowed_origins")
@@ -269,6 +306,8 @@ impl Router {
             .map(|entry| {
                 serde_json::json!({
                     "host": entry.host,
+                    "exposure": entry.exposure,
+                    "mcp_enabled": entry.mcp.as_ref().is_some_and(|m| m.enabled),
                     "handler": entry.handler,
                 })
             })
@@ -291,6 +330,55 @@ impl Router {
                 self.requests.fetch_add(1, Ordering::Relaxed);
                 return Ok(sso.portal(req, &routes).await);
             }
+        }
+
+        if req.uri().path() == "/metrics" && self.metrics_enabled {
+            if let Err(resp) =
+                mcp::check_lan_exposure(req.headers(), req.extensions(), &self.proxy)
+            {
+                return Ok(resp);
+            }
+            return Ok(Response::builder().header(header::CONTENT_TYPE, "text/plain; version=0.0.4")
+                .body(Body::from(format!("# HELP beacon_requests_total Public requests handled by Beacon\n# TYPE beacon_requests_total counter\nbeacon_requests_total {}\n", self.requests.load(Ordering::Relaxed))))?);
+        }
+
+        if let Some(entry) = route {
+            if entry.exposure == SiteExposure::Lan {
+                if let Err(resp) =
+                    mcp::check_lan_exposure(req.headers(), req.extensions(), &self.proxy)
+                {
+                    self.requests.fetch_add(1, Ordering::Relaxed);
+                    return Ok(resp);
+                }
+            }
+
+            if let Some(mcp_cfg) = entry.mcp.as_ref().filter(|m| m.enabled) {
+                let path = req.uri().path().to_string();
+                if oauth::OAuthProvider::is_oauth_path(&path) {
+                    self.requests.fetch_add(1, Ordering::Relaxed);
+                    let Some(oauth) = &self.oauth else {
+                        return Ok(Response::builder()
+                            .status(StatusCode::SERVICE_UNAVAILABLE)
+                            .header(header::CACHE_CONTROL, "no-store")
+                            .body(Body::from("OAuth provider not configured"))?);
+                    };
+                    return Ok(oauth.handle(req, &host, &mcp_cfg.path).await);
+                }
+                if path == mcp_cfg.path {
+                    self.requests.fetch_add(1, Ordering::Relaxed);
+                    return self.handle_mcp_request(req, &host, entry, mcp_cfg).await;
+                }
+                if entry.exposure == SiteExposure::Public {
+                    self.requests.fetch_add(1, Ordering::Relaxed);
+                    return Ok(Response::builder()
+                        .status(StatusCode::NOT_FOUND)
+                        .header(header::CACHE_CONTROL, "no-store")
+                        .body(Body::from("Not found"))?);
+                }
+            }
+        }
+
+        if let Some(sso) = &self.sso {
             if let Some(response) =
                 sso.gate(&mut req, &host, route.map(|entry| entry.host.as_str()))
             {
@@ -299,10 +387,6 @@ impl Router {
             }
         }
 
-        if req.uri().path() == "/metrics" && self.metrics_enabled {
-            return Ok(Response::builder().header(header::CONTENT_TYPE, "text/plain; version=0.0.4")
-                .body(Body::from(format!("# HELP beacon_requests_total Public requests handled by Beacon\n# TYPE beacon_requests_total counter\nbeacon_requests_total {}\n", self.requests.load(Ordering::Relaxed))))?);
-        }
         self.requests.fetch_add(1, Ordering::Relaxed);
 
         if let Some(entry) = route {
@@ -325,6 +409,232 @@ impl Router {
         Ok(Response::builder()
             .status(StatusCode::NOT_FOUND)
             .body(Body::from("Site not found"))?)
+    }
+
+    async fn handle_mcp_request(
+        &self,
+        req: Request,
+        host: &str,
+        entry: &RouteEntry,
+        mcp_cfg: &McpPublishConfig,
+    ) -> Result<Response> {
+        let require_oauth = mcp_cfg.require_oauth || entry.exposure == SiteExposure::Public;
+        if require_oauth {
+            let www_auth = oauth::OAuthProvider::www_authenticate_header(host);
+            let Some(oauth) = &self.oauth else {
+                return Ok(mcp::unauthorized_mcp_response(
+                    host,
+                    &www_auth,
+                    "OAuth provider not configured",
+                ));
+            };
+            let Some(token) = mcp::extract_bearer_token(req.headers()) else {
+                return Ok(mcp::unauthorized_mcp_response(
+                    host,
+                    &www_auth,
+                    "Bearer token required",
+                ));
+            };
+            let expected_resource = format!("https://{}{}", host, mcp_cfg.path);
+            if oauth.verify_mcp_bearer(token, &expected_resource).is_err() {
+                return Ok(mcp::unauthorized_mcp_response(
+                    host,
+                    &www_auth,
+                    "Invalid or expired Bearer token",
+                ));
+            }
+        }
+
+        let target = match &entry.handler {
+            Handler::Proxy(proxy) => {
+                let path = req.uri().path();
+                let mut target = proxy.default.clone();
+                for pr in &proxy.path_routes {
+                    if path_matches(path, &pr.matcher) {
+                        target = pr.target.clone();
+                        break;
+                    }
+                }
+                target
+            }
+            Handler::Composite(composite) => {
+                let path = req.uri().path();
+                let mut action = &composite.default;
+                for cr in &composite.routes {
+                    if path_matches(path, &cr.matcher) {
+                        action = &cr.action;
+                        break;
+                    }
+                }
+                match action {
+                    RouteAction::Proxy(t) => t.clone(),
+                    _ => {
+                        return Ok(Response::builder()
+                            .status(StatusCode::BAD_GATEWAY)
+                            .body(Body::from("MCP route does not target a proxy upstream"))?);
+                    }
+                }
+            }
+            _ => {
+                return Ok(Response::builder()
+                    .status(StatusCode::BAD_GATEWAY)
+                    .body(Body::from("MCP route does not target a proxy upstream"))?);
+            }
+        };
+
+        if self.is_circuit_open(&target.upstream).await {
+            return Ok(Response::builder()
+                .status(StatusCode::SERVICE_UNAVAILABLE)
+                .body(Body::from("Upstream circuit open due to repeated failures"))?);
+        }
+
+        let (mut parts, body) = req.into_parts();
+        if let Err(resp) =
+            mcp::rewrite_upstream_auth(&mut parts.headers, mcp_cfg.upstream_bearer_env.as_deref())
+        {
+            return Ok(resp);
+        }
+
+        let allowlist = mcp_cfg.allowed_tools.as_deref();
+        if allowlist.is_some() {
+            parts.headers.remove(header::ACCEPT_ENCODING);
+            parts.headers.insert(
+                header::ACCEPT_ENCODING,
+                HeaderValue::from_static("identity"),
+            );
+            if parts.method == axum::http::Method::POST
+                && mcp::has_non_identity_encoding(&parts.headers)
+            {
+                return Ok(Response::builder()
+                    .status(StatusCode::UNSUPPORTED_MEDIA_TYPE)
+                    .header(header::CACHE_CONTROL, "no-store")
+                    .body(Body::from("Compressed MCP requests are not supported"))?);
+            }
+        }
+
+        let max_req = self.proxy.max_request_body_bytes.min(mcp::MAX_MCP_REQUEST_BYTES);
+        let body_bytes = match to_bytes(body, max_req).await {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                return Ok(Response::builder()
+                    .status(StatusCode::PAYLOAD_TOO_LARGE)
+                    .header(header::CACHE_CONTROL, "no-store")
+                    .body(Body::from("MCP request body exceeds limit"))?);
+            }
+        };
+
+        let mut should_filter_response = false;
+        if let Some(allowlist) = allowlist {
+            if parts.method == axum::http::Method::POST {
+                match mcp::inspect_mcp_post_body(&body_bytes, allowlist) {
+                    Ok(insp) => should_filter_response = insp.has_tools_list,
+                    Err(resp) => return Ok(resp),
+                }
+            }
+        }
+
+        let path_and_query = parts
+            .uri
+            .path_and_query()
+            .map(|pq| pq.as_str())
+            .unwrap_or("/");
+        let url = build_upstream_http_url(&target.upstream, path_and_query);
+
+        let mut forwarded_headers = self.forward_headers(&parts.headers, &parts.extensions);
+        if let Some(host_override) = &target.host_override {
+            if let Ok(value) = HeaderValue::from_str(host_override) {
+                forwarded_headers.insert(header::HOST, value);
+            }
+        }
+
+        let resp = match self
+            .client
+            .request(parts.method.clone(), &url)
+            .headers(forwarded_headers)
+            .body(body_bytes)
+            .send()
+            .await
+        {
+            Ok(resp) => resp,
+            Err(e) => {
+                self.mark_failure(&target.upstream).await;
+                return Ok(Response::builder()
+                    .status(StatusCode::BAD_GATEWAY)
+                    .body(Body::from(format!("Upstream request failed: {}", e)))?);
+            }
+        };
+
+        if resp.status().is_server_error() {
+            self.mark_failure(&target.upstream).await;
+        } else {
+            self.mark_success(&target.upstream).await;
+        }
+
+        let status = StatusCode::from_u16(resp.status().as_u16())?;
+        if should_filter_response && status.is_success() {
+            if let Some(allowlist) = allowlist {
+                if mcp::has_non_identity_encoding(resp.headers()) {
+                    return Ok(Response::builder()
+                        .status(StatusCode::BAD_GATEWAY)
+                        .header(header::CACHE_CONTROL, "no-store")
+                        .body(Body::from("Unexpected compressed MCP upstream response"))?);
+                }
+                let is_sse = resp
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
+
+                let mut builder = Response::builder().status(status);
+                for (name, value) in resp.headers() {
+                    if !is_hop_by_hop(name.as_str()) && name != header::CONTENT_LENGTH {
+                        builder = builder.header(name, value);
+                    }
+                }
+
+                let mut raw = Vec::new();
+                let mut stream = resp.bytes_stream();
+                while let Some(chunk) = stream.next().await {
+                    let chunk = match chunk {
+                        Ok(c) => c,
+                        Err(_) => {
+                            return Ok(Response::builder()
+                                .status(StatusCode::BAD_GATEWAY)
+                                .body(Body::from("Failed reading MCP upstream response"))?);
+                        }
+                    };
+                    if raw.len().saturating_add(chunk.len()) > mcp::MAX_MCP_RESPONSE_BYTES {
+                        return Ok(Response::builder()
+                            .status(StatusCode::BAD_GATEWAY)
+                            .header(header::CACHE_CONTROL, "no-store")
+                            .body(Body::from("MCP upstream response exceeds limit"))?);
+                    }
+                    raw.extend_from_slice(&chunk);
+                }
+
+                let filtered = if is_sse {
+                    mcp::filter_sse_tools_list_body(&raw, allowlist)
+                } else {
+                    mcp::filter_json_tools_list_body(&raw, allowlist)
+                };
+                let Ok(filtered) = filtered else {
+                    return Ok(Response::builder()
+                        .status(StatusCode::BAD_GATEWAY)
+                        .header(header::CACHE_CONTROL, "no-store")
+                        .body(Body::from("Malformed MCP tools/list upstream response"))?);
+                };
+                return Ok(builder.body(Body::from(filtered))?);
+            }
+        }
+
+        let mut builder = Response::builder().status(status);
+        for (name, value) in resp.headers() {
+            if !is_hop_by_hop(name.as_str()) {
+                builder = builder.header(name, value);
+            }
+        }
+        let stream = resp.bytes_stream().map_err(std::io::Error::other);
+        Ok(builder.body(Body::from_stream(stream))?)
     }
 
     async fn dispatch_handler(&self, req: Request, handler: &Handler) -> Result<Response> {
@@ -1359,10 +1669,15 @@ mod tests {
                 handler_config: config,
                 tls_enabled: false,
                 status: "active".into(),
+                exposure: SiteExposure::Lan,
+                mcp: None,
                 created_at: Default::default(),
                 updated_at: Default::default(),
             }]);
             let mut request = websocket_request();
+            request.extensions_mut().insert(axum::extract::ConnectInfo(
+                "127.0.0.1:40000".parse::<std::net::SocketAddr>().unwrap(),
+            ));
             if let Some(origin) = origin {
                 request
                     .headers_mut()
@@ -1513,12 +1828,17 @@ mod tests {
             handler_config: serde_json::json!({"upstream": upstream}),
             tls_enabled: false,
             status: "active".into(),
+            exposure: SiteExposure::Lan,
+            mcp: None,
             created_at: Default::default(),
             updated_at: Default::default(),
         }]);
         let request = Request::builder()
             .uri("/")
             .header("host", "example.test")
+            .extension(axum::extract::ConnectInfo(
+                "127.0.0.1:40000".parse::<std::net::SocketAddr>().unwrap(),
+            ))
             .body(Body::empty())
             .unwrap();
         let response = router.handle(request).await.unwrap();
@@ -1589,6 +1909,9 @@ mod tests {
         let req = || {
             Request::builder()
                 .uri("/metrics")
+                .extension(axum::extract::ConnectInfo(
+                    "127.0.0.1:40000".parse::<std::net::SocketAddr>().unwrap(),
+                ))
                 .body(Body::empty())
                 .unwrap()
         };
@@ -1853,5 +2176,569 @@ mod tests {
             resp.headers().get(header::LOCATION).unwrap(),
             "https://www.example.com/pricing?plan=pro"
         );
+    }
+
+    #[tokio::test]
+    async fn exposure_lan_blocks_public_and_allows_lan_and_gates_metrics() {
+        let mut router = Router::new(ProxyConfig::default());
+        router.metrics_enabled = true;
+        router.update_sites(vec![Site {
+            id: Default::default(),
+            domain: "lan.example.com".into(),
+            subdomain: String::new(),
+            handler_type: "redirect".into(),
+            handler_config: serde_json::json!({"to": "https://example.org"}),
+            tls_enabled: false,
+            status: "active".into(),
+            exposure: SiteExposure::Lan,
+            mcp: None,
+            created_at: Default::default(),
+            updated_at: Default::default(),
+        }]);
+
+        // Missing ConnectInfo fails closed (403)
+        let missing = Request::builder()
+            .uri("/")
+            .header(header::HOST, "lan.example.com")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            router.handle(missing).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // Public IPv4 fails closed (403)
+        let pub_v4 = Request::builder()
+            .uri("/")
+            .header(header::HOST, "lan.example.com")
+            .extension(axum::extract::ConnectInfo(
+                "203.0.113.10:40000".parse::<std::net::SocketAddr>().unwrap(),
+            ))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            router.handle(pub_v4).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // IPv4-mapped IPv6 public address fails closed (403)
+        let mapped_pub = Request::builder()
+            .uri("/")
+            .header(header::HOST, "lan.example.com")
+            .extension(axum::extract::ConnectInfo(
+                "[::ffff:203.0.113.10]:40000"
+                    .parse::<std::net::SocketAddr>()
+                    .unwrap(),
+            ))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            router.handle(mapped_pub).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // LAN IP with CF-Ray public ingress header fails closed (403)
+        let cf_hdr = Request::builder()
+            .uri("/")
+            .header(header::HOST, "lan.example.com")
+            .header("cf-ray", "abc123")
+            .extension(axum::extract::ConnectInfo(
+                "10.0.0.50:40000".parse::<std::net::SocketAddr>().unwrap(),
+            ))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            router.handle(cf_hdr).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // Clean LAN IP succeeds
+        let ok_lan = Request::builder()
+            .uri("/")
+            .header(header::HOST, "lan.example.com")
+            .extension(axum::extract::ConnectInfo(
+                "10.0.0.50:40000".parse::<std::net::SocketAddr>().unwrap(),
+            ))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            router.handle(ok_lan).await.unwrap().status(),
+            StatusCode::FOUND
+        );
+
+        // /metrics is gated behind LAN exposure
+        let pub_metrics = Request::builder()
+            .uri("/metrics")
+            .header(header::HOST, "lan.example.com")
+            .extension(axum::extract::ConnectInfo(
+                "203.0.113.10:40000".parse::<std::net::SocketAddr>().unwrap(),
+            ))
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            router.handle(pub_metrics).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    async fn public_mcp_oauth_gate_surface_isolation_and_tool_filtering() {
+        use axum::{routing::post, Router as AxumRouter};
+        use std::sync::atomic::AtomicUsize;
+
+        let upstream_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&upstream_hits);
+
+        let app = AxumRouter::new().route(
+            "/mcp",
+            post(move |headers: HeaderMap, body: axum::body::Bytes| {
+                let hits = Arc::clone(&hits_clone);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(
+                        headers
+                            .get(header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok()),
+                        Some("Bearer upstream-secret-token")
+                    );
+                    assert_eq!(
+                        headers
+                            .get(header::ACCEPT_ENCODING)
+                            .and_then(|v| v.to_str().ok()),
+                        Some("identity")
+                    );
+                    let val: Value = serde_json::from_slice(&body).unwrap();
+                    let method = val["method"].as_str().unwrap_or("");
+                    if method == "tools/list" {
+                        let accept = headers
+                            .get(header::ACCEPT)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        if accept.contains("text/event-stream") {
+                            let sse = concat!(
+                                "event: message\r\n",
+                                "data: {\"jsonrpc\":\"2.0\",\"id\":1,\r\n",
+                                "data: \"result\":{\"tools\":[{\"name\":\"bootstrap\"},{\"name\":\"dispatch_run\"}]}}\r\n",
+                                "\r\n"
+                            );
+                            return Response::builder()
+                                .status(StatusCode::OK)
+                                .header(header::CONTENT_TYPE, "text/event-stream")
+                                .header("mcp-session-id", "sess-sse-1")
+                                .body(Body::from(sse))
+                                .unwrap();
+                        }
+                        let payload = serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": val["id"],
+                            "result": {
+                                "tools": [
+                                    {"name": "bootstrap", "description": "ok"},
+                                    {"name": "approve_release", "description": "blocked"}
+                                ]
+                            }
+                        })
+                        .to_string();
+                        return Response::builder()
+                            .status(StatusCode::OK)
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .header("mcp-session-id", "sess-json-1")
+                            .body(Body::from(payload))
+                            .unwrap();
+                    }
+                    let payload = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": val["id"],
+                        "result": {"ok": true}
+                    })
+                    .to_string();
+                    Response::builder()
+                        .status(StatusCode::OK)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .header("mcp-session-id", "sess-call-1")
+                        .body(Body::from(payload))
+                        .unwrap()
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let env_key = "BEACON_MCP_UPSTREAM_TEST_UNIT";
+        std::env::set_var(env_key, "upstream-secret-token");
+
+        let auth = Arc::new(AuthManager::new(beacon_core::AuthConfig {
+            enabled: true,
+            username: "owner".into(),
+            password: "test-password".into(),
+            ..Default::default()
+        }));
+        let sso_cfg = SsoConfig {
+            enabled: true,
+            portal_host: "auth.example.com".into(),
+            cookie_domain: ".example.com".into(),
+            protected_hosts: vec!["*.example.com".into()],
+            signing_secret: Some("sso-signing-secret-test".into()),
+            ..Default::default()
+        };
+        let oauth_cfg = OAuthConfig {
+            enabled: true,
+            signing_secret: Some("oauth-signing-secret-test".into()),
+            ..Default::default()
+        };
+
+        let router = Router::new(ProxyConfig::default())
+            .with_sso(sso_cfg, Arc::clone(&auth))
+            .unwrap()
+            .with_oauth(oauth_cfg, Arc::clone(&auth), None)
+            .unwrap();
+
+        router.update_sites(vec![Site {
+            id: Default::default(),
+            domain: "example.com".into(),
+            subdomain: "mcp".into(),
+            handler_type: "proxy".into(),
+            handler_config: serde_json::json!({"upstream": format!("http://{addr}")}),
+            tls_enabled: true,
+            status: "active".into(),
+            exposure: SiteExposure::Public,
+            mcp: Some(McpPublishConfig {
+                enabled: true,
+                path: "/mcp".into(),
+                require_oauth: true,
+                allowed_tools: Some(vec!["bootstrap".into()]),
+                upstream_bearer_env: Some(env_key.into()),
+            }),
+            created_at: Default::default(),
+            updated_at: Default::default(),
+        }]);
+
+        let pub_peer = axum::extract::ConnectInfo(
+            "203.0.113.50:44444".parse::<std::net::SocketAddr>().unwrap(),
+        );
+
+        // 1. Public MCP surface fail-closed on non-MCP/non-OAuth paths
+        for blocked_path in ["/mcp/", "/mcp/foo", "/ready", "/"] {
+            let req = Request::builder()
+                .uri(blocked_path)
+                .header(header::HOST, "mcp.example.com")
+                .extension(pub_peer)
+                .body(Body::empty())
+                .unwrap();
+            assert_eq!(
+                router.handle(req).await.unwrap().status(),
+                StatusCode::NOT_FOUND,
+                "{blocked_path}"
+            );
+        }
+
+        // 2. Unauthenticated POST/GET/DELETE /mcp returns 401 + WWW-Authenticate (never 302 from SSO)
+        for method in [
+            axum::http::Method::POST,
+            axum::http::Method::GET,
+            axum::http::Method::DELETE,
+        ] {
+            let req = Request::builder()
+                .method(method.clone())
+                .uri("/mcp")
+                .header(header::HOST, "mcp.example.com")
+                .header(header::ACCEPT, "text/html,application/json")
+                .extension(pub_peer)
+                .body(Body::empty())
+                .unwrap();
+            let resp = router.handle(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{method}");
+            assert_eq!(
+                resp.headers()
+                    .get(header::WWW_AUTHENTICATE)
+                    .and_then(|v| v.to_str().ok()),
+                Some("Bearer resource_metadata=\"https://mcp.example.com/.well-known/oauth-protected-resource\"")
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("no-store")
+            );
+        }
+
+        // 3. /.well-known/oauth-protected-resource is served publicly before SSO gate
+        let meta_req = Request::builder()
+            .uri("/.well-known/oauth-protected-resource")
+            .header(header::HOST, "mcp.example.com")
+            .extension(pub_peer)
+            .body(Body::empty())
+            .unwrap();
+        let meta_resp = router.handle(meta_req).await.unwrap();
+        assert_eq!(meta_resp.status(), StatusCode::OK);
+        let meta_body: Value =
+            serde_json::from_slice(&to_bytes(meta_resp.into_body(), 8192).await.unwrap()).unwrap();
+        assert_eq!(meta_body["resource"], "https://mcp.example.com/mcp");
+
+        // 4. Mint a valid OAuth token via full PKCE flow (DCR -> SSO login -> authorize -> token)
+        let dcr_req = Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/oauth/register")
+            .header(header::HOST, "mcp.example.com")
+            .header(header::CONTENT_TYPE, "application/json")
+            .extension(pub_peer)
+            .body(Body::from(
+                serde_json::json!({
+                    "client_name": "Test Client",
+                    "redirect_uris": ["http://127.0.0.1:9999/cb"]
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let dcr_resp = router.handle(dcr_req).await.unwrap();
+        assert_eq!(dcr_resp.status(), StatusCode::CREATED);
+        let dcr_json: Value =
+            serde_json::from_slice(&to_bytes(dcr_resp.into_body(), 8192).await.unwrap()).unwrap();
+        let client_id = dcr_json["client_id"].as_str().unwrap().to_string();
+
+        // Login on SSO portal to obtain beacon_sso cookie
+        let login_req = Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/login")
+            .header(header::HOST, "auth.example.com")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .extension(pub_peer)
+            .body(Body::from("username=owner&password=test-password"))
+            .unwrap();
+        let login_resp = router.handle(login_req).await.unwrap();
+        assert_eq!(login_resp.status(), StatusCode::SEE_OTHER);
+        let sso_cookie = login_resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+
+        // PKCE S256
+        let verifier = "test-verifier-string-with-sufficient-entropy-0123456789";
+        let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(ring::digest::digest(&ring::digest::SHA256, verifier.as_bytes()));
+
+        let auth_query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("response_type", "code")
+            .append_pair("client_id", &client_id)
+            .append_pair("redirect_uri", "http://127.0.0.1:9999/cb")
+            .append_pair("code_challenge", &challenge)
+            .append_pair("code_challenge_method", "S256")
+            .append_pair("resource", "https://mcp.example.com/mcp")
+            .append_pair("state", "st1")
+            .finish();
+        let get_auth = Request::builder()
+            .uri(format!("/oauth/authorize?{auth_query}"))
+            .header(header::HOST, "mcp.example.com")
+            .header(header::COOKIE, &sso_cookie)
+            .extension(pub_peer)
+            .body(Body::empty())
+            .unwrap();
+        let consent_resp = router.handle(get_auth).await.unwrap();
+        assert_eq!(consent_resp.status(), StatusCode::OK);
+        let csrf_cookie = consent_resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        let consent_html =
+            String::from_utf8(to_bytes(consent_resp.into_body(), 32768).await.unwrap().to_vec())
+                .unwrap();
+        let csrf_token = consent_html
+            .split("name=\"csrf_token\" value=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap()
+            .to_string();
+
+        let post_form = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("decision", "approve")
+            .append_pair("csrf_token", &csrf_token)
+            .append_pair("client_id", &client_id)
+            .append_pair("redirect_uri", "http://127.0.0.1:9999/cb")
+            .append_pair("code_challenge", &challenge)
+            .append_pair("code_challenge_method", "S256")
+            .append_pair("resource", "https://mcp.example.com/mcp")
+            .append_pair("state", "st1")
+            .finish();
+        let post_auth = Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/oauth/authorize")
+            .header(header::HOST, "mcp.example.com")
+            .header(header::COOKIE, format!("{sso_cookie}; {csrf_cookie}"))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .extension(pub_peer)
+            .body(Body::from(post_form))
+            .unwrap();
+        let redir_resp = router.handle(post_auth).await.unwrap();
+        assert_eq!(redir_resp.status(), StatusCode::FOUND);
+        let location = redir_resp
+            .headers()
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let parsed_loc = url::Url::parse(location).unwrap();
+        let code = parsed_loc
+            .query_pairs()
+            .find(|(k, _)| k == "code")
+            .unwrap()
+            .1
+            .into_owned();
+
+        let tok_form = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair("grant_type", "authorization_code")
+            .append_pair("code", &code)
+            .append_pair("redirect_uri", "http://127.0.0.1:9999/cb")
+            .append_pair("client_id", &client_id)
+            .append_pair("code_verifier", verifier)
+            .append_pair("resource", "https://mcp.example.com/mcp")
+            .finish();
+        let tok_req = Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/oauth/token")
+            .header(header::HOST, "mcp.example.com")
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .extension(pub_peer)
+            .body(Body::from(tok_form))
+            .unwrap();
+        let tok_resp = router.handle(tok_req).await.unwrap();
+        assert_eq!(tok_resp.status(), StatusCode::OK);
+        let tok_json: Value =
+            serde_json::from_slice(&to_bytes(tok_resp.into_body(), 8192).await.unwrap()).unwrap();
+        let access_token = tok_json["access_token"].as_str().unwrap().to_string();
+
+        // 5. Blocked tools/call is rejected with -32003 BEFORE touching upstream
+        let blocked_call = Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/mcp")
+            .header(header::HOST, "mcp.example.com")
+            .header(header::AUTHORIZATION, format!("Bearer {access_token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .extension(pub_peer)
+            .body(Body::from(
+                r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"dispatch_run","arguments":{}}}"#,
+            ))
+            .unwrap();
+        let blocked_resp = router.handle(blocked_call).await.unwrap();
+        assert_eq!(blocked_resp.status(), StatusCode::OK);
+        let blocked_json: Value =
+            serde_json::from_slice(&to_bytes(blocked_resp.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(blocked_json["error"]["code"], -32003);
+        assert_eq!(upstream_hits.load(Ordering::SeqCst), 0);
+
+        // 6. Compressed POST /mcp is rejected with 415 before upstream
+        let gzip_req = Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/mcp")
+            .header(header::HOST, "mcp.example.com")
+            .header(header::AUTHORIZATION, format!("Bearer {access_token}"))
+            .header(header::CONTENT_ENCODING, "gzip")
+            .extension(pub_peer)
+            .body(Body::from(b"fake-gzip".as_slice()))
+            .unwrap();
+        assert_eq!(
+            router.handle(gzip_req).await.unwrap().status(),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE
+        );
+        assert_eq!(upstream_hits.load(Ordering::SeqCst), 0);
+
+        // 7. Allowed tools/call reaches upstream with upstream_bearer_env injected
+        let ok_call = Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/mcp")
+            .header(header::HOST, "mcp.example.com")
+            .header(header::AUTHORIZATION, format!("Bearer {access_token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .extension(pub_peer)
+            .body(Body::from(
+                r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"bootstrap","arguments":{}}}"#,
+            ))
+            .unwrap();
+        let ok_resp = router.handle(ok_call).await.unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        assert_eq!(
+            ok_resp
+                .headers()
+                .get("mcp-session-id")
+                .and_then(|v| v.to_str().ok()),
+            Some("sess-call-1")
+        );
+        assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+
+        // 8. tools/list JSON response is filtered
+        let list_json_req = Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/mcp")
+            .header(header::HOST, "mcp.example.com")
+            .header(header::AUTHORIZATION, format!("Bearer {access_token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "application/json")
+            .extension(pub_peer)
+            .body(Body::from(r#"{"jsonrpc":"2.0","id":9,"method":"tools/list"}"#))
+            .unwrap();
+        let list_json_resp = router.handle(list_json_req).await.unwrap();
+        assert_eq!(list_json_resp.status(), StatusCode::OK);
+        assert_eq!(
+            list_json_resp
+                .headers()
+                .get("mcp-session-id")
+                .and_then(|v| v.to_str().ok()),
+            Some("sess-json-1")
+        );
+        let list_val: Value =
+            serde_json::from_slice(&to_bytes(list_json_resp.into_body(), 8192).await.unwrap())
+                .unwrap();
+        let tools = list_val["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0]["name"], "bootstrap");
+
+        // 9. tools/list SSE response is filtered and preserves Mcp-Session-Id
+        let list_sse_req = Request::builder()
+            .method(axum::http::Method::POST)
+            .uri("/mcp")
+            .header(header::HOST, "mcp.example.com")
+            .header(header::AUTHORIZATION, format!("Bearer {access_token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "text/event-stream")
+            .extension(pub_peer)
+            .body(Body::from(r#"{"jsonrpc":"2.0","id":10,"method":"tools/list"}"#))
+            .unwrap();
+        let list_sse_resp = router.handle(list_sse_req).await.unwrap();
+        assert_eq!(list_sse_resp.status(), StatusCode::OK);
+        assert_eq!(
+            list_sse_resp
+                .headers()
+                .get("mcp-session-id")
+                .and_then(|v| v.to_str().ok()),
+            Some("sess-sse-1")
+        );
+        let sse_text =
+            String::from_utf8(to_bytes(list_sse_resp.into_body(), 8192).await.unwrap().to_vec())
+                .unwrap();
+        assert!(sse_text.contains("\"bootstrap\""));
+        assert!(!sse_text.contains("dispatch_run"));
+
+        std::env::remove_var(env_key);
+        server.abort();
     }
 }

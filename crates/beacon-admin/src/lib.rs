@@ -13,7 +13,8 @@ use auth::extract_token;
 pub use auth::AuthManager;
 use beacon_brain::Brain;
 use beacon_core::{
-    DeployResult, OneShotDeployRequest, OneShotDeployResult, OperationRecord, OperationStep, Site,
+    DeployResult, McpPublishConfig, OneShotDeployRequest, OneShotDeployResult, OperationRecord,
+    OperationStep, Site, SiteExposure,
 };
 use beacon_dns::{DnsChange, DnsProvider};
 use beacon_http::Router as HttpRouter;
@@ -312,22 +313,33 @@ struct CreateSiteRequest {
     handler_config: serde_json::Value,
     #[serde(default)]
     tls_enabled: bool,
+    #[serde(default)]
+    exposure: SiteExposure,
+    #[serde(default)]
+    mcp: Option<McpPublishConfig>,
 }
 
 async fn create_site(
     State(state): State<AdminState>,
     Json(req): Json<CreateSiteRequest>,
 ) -> Json<ApiResponse<Site>> {
+    if let Some(mcp_cfg) = &req.mcp {
+        if let Err(e) = mcp_cfg.validate(req.exposure) {
+            return Json(ApiResponse::error(&e.to_string()));
+        }
+    }
     let subdomain = norm_sub(&req.subdomain);
     match mutate_site(
         &state.store,
         &state.http_router,
-        state.store.create_site(
+        state.store.create_site_with_options(
             &req.domain,
             &subdomain,
             &req.handler_type,
             req.handler_config.clone(),
             req.tls_enabled,
+            req.exposure,
+            req.mcp.clone(),
         ),
     )
     .await
@@ -360,13 +372,15 @@ async fn create_site(
                 let result = mutate_site(
                     &state.store,
                     &state.http_router,
-                    state.store.update_site(
+                    state.store.update_site_with_options(
                         &req.domain,
                         &subdomain,
                         Some(&req.handler_type),
                         Some(&req.handler_config),
                         Some(req.tls_enabled),
                         None,
+                        Some(req.exposure),
+                        Some(req.mcp.as_ref()),
                     ),
                 )
                 .await;
@@ -387,6 +401,14 @@ async fn create_site(
     }
 }
 
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
 #[derive(Deserialize, Serialize)]
 struct PatchSiteRequest {
     #[serde(default)]
@@ -397,6 +419,10 @@ struct PatchSiteRequest {
     tls_enabled: Option<bool>,
     #[serde(default)]
     status: Option<String>,
+    #[serde(default)]
+    exposure: Option<SiteExposure>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    mcp: Option<Option<McpPublishConfig>>,
 }
 
 /// Hot update: persist + live router refresh, no process restart.
@@ -406,16 +432,19 @@ async fn patch_site(
     Json(req): Json<PatchSiteRequest>,
 ) -> Json<ApiResponse<Site>> {
     let subdomain = norm_sub(&subdomain);
+    let mcp_update = req.mcp.as_ref().map(|inner| inner.as_ref());
     let result = mutate_site(
         &state.store,
         &state.http_router,
-        state.store.update_site(
+        state.store.update_site_with_options(
             &domain,
             &subdomain,
             req.handler_type.as_deref(),
             req.handler_config.as_ref(),
             req.tls_enabled,
             req.status.as_deref(),
+            req.exposure,
+            mcp_update,
         ),
     )
     .await;
@@ -1179,6 +1208,8 @@ mod ui_tests {
             handler_config: serde_json::json!({"to":"https://example.org"}),
             tls_enabled: false,
             status: "active".into(),
+            exposure: beacon_core::SiteExposure::Lan,
+            mcp: None,
             created_at: chrono::Utc::now(),
             updated_at: chrono::Utc::now(),
         };
