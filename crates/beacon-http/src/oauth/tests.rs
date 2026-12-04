@@ -713,3 +713,90 @@ async fn long_2048_byte_state_round_trips_through_authorize() {
     let code = approve_and_get_code(&provider, &client_id, redirect_uri, &challenge, &long_state).await;
     assert!(!code.is_empty());
 }
+
+#[tokio::test]
+async fn consent_synchronizer_token_works_without_csrf_cookie_and_rejects_wrong_token() {
+    let sso = Arc::new(MockSso {
+        subject: Some("scott".to_string()),
+    });
+    let provider = test_provider(16, Some(sso));
+    let redirect_uri = "https://gemini.google.com/oauth/callback";
+    let client_id = register_client(&provider, redirect_uri).await;
+    let verifier = "pkce-verifier-no-csrf-cookie-test-0123456789abcdef0123456789";
+    let challenge = s256_challenge(verifier);
+
+    let q = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("response_type", "code")
+        .append_pair("client_id", &client_id)
+        .append_pair("redirect_uri", redirect_uri)
+        .append_pair("code_challenge", &challenge)
+        .append_pair("code_challenge_method", "S256")
+        .append_pair("state", "st-sync")
+        .finish();
+    let get_req = Request::builder()
+        .method("GET")
+        .uri(format!("/oauth/authorize?{q}"))
+        .header(header::COOKIE, "beacon_sso=valid")
+        .body(Body::empty())
+        .unwrap();
+    let get_resp = provider
+        .handle(get_req, "mcp-streamline.thaladex.app", "/mcp")
+        .await;
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    let set_cookie = get_resp
+        .headers()
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(set_cookie.contains("Path=/; HttpOnly; Secure; SameSite=None; Max-Age=900"));
+    let html_bytes = to_bytes(get_resp.into_body(), 1024 * 1024).await.unwrap();
+    let csrf_form = extract_csrf_from_html(std::str::from_utf8(&html_bytes).unwrap());
+
+    // 1. Cookie absent + wrong form csrf_token is rejected with 400.
+    let bad_form = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("csrf_token", "totally-wrong-csrf-token")
+        .append_pair("decision", "approve")
+        .finish();
+    let bad_post = Request::builder()
+        .method("POST")
+        .uri("/oauth/authorize")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header(header::ORIGIN, "https://mcp-streamline.thaladex.app")
+        .header("sec-fetch-site", "same-origin")
+        .header(header::COOKIE, "beacon_sso=valid")
+        .body(Body::from(bad_form))
+        .unwrap();
+    let bad_resp = provider
+        .handle(bad_post, "mcp-streamline.thaladex.app", "/mcp")
+        .await;
+    assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+    // 2. Cookie absent + valid synchronizer form csrf_token + same-origin + valid SSO succeeds.
+    let good_form = url::form_urlencoded::Serializer::new(String::new())
+        .append_pair("csrf_token", &csrf_form)
+        .append_pair("decision", "approve")
+        .finish();
+    let good_post = Request::builder()
+        .method("POST")
+        .uri("/oauth/authorize")
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header(header::ORIGIN, "https://mcp-streamline.thaladex.app")
+        .header("sec-fetch-site", "same-origin")
+        .header(header::COOKIE, "beacon_sso=valid")
+        .body(Body::from(good_form))
+        .unwrap();
+    let good_resp = provider
+        .handle(good_post, "mcp-streamline.thaladex.app", "/mcp")
+        .await;
+    assert_eq!(good_resp.status(), StatusCode::FOUND);
+    let loc = good_resp
+        .headers()
+        .get(header::LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(loc.starts_with(redirect_uri));
+    assert!(loc.contains("code="));
+    assert!(loc.contains("state=st-sync"));
+}

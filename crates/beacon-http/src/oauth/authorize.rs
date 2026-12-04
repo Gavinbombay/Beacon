@@ -233,6 +233,7 @@ impl OAuthProvider {
             state.pending_consents.insert(
                 csrf_hash,
                 PendingConsent {
+                    csrf_token: csrf_token.clone(),
                     subject: subject.clone(),
                     host: host.to_string(),
                     client_id: client.client_id.clone(),
@@ -372,22 +373,23 @@ impl OAuthProvider {
             );
         };
 
-        let Some(cookie_token) = csrf_cookie else {
+        if form.csrf_token.is_empty() {
             return html_error(
                 StatusCode::BAD_REQUEST,
                 "Invalid consent session",
-                "Missing authorization CSRF cookie.",
+                "Missing authorization CSRF token.",
             );
-        };
-        if !self.ct_eq(cookie_token.as_bytes(), form.csrf_token.as_bytes())
-        {
-            let mut resp = html_error(
-                StatusCode::BAD_REQUEST,
-                "Invalid consent session",
-                "Authorization CSRF token mismatch.",
-            );
-            set_csrf_cookie(&mut resp, "", 0);
-            return resp;
+        }
+        if let Some(cookie_token) = csrf_cookie {
+            if !self.ct_eq(cookie_token.as_bytes(), form.csrf_token.as_bytes()) {
+                let mut resp = html_error(
+                    StatusCode::BAD_REQUEST,
+                    "Invalid consent session",
+                    "Authorization CSRF token mismatch.",
+                );
+                set_csrf_cookie(&mut resp, "", 0);
+                return resp;
+            }
         }
 
         let now = now_seconds();
@@ -408,7 +410,10 @@ impl OAuthProvider {
             return resp;
         };
 
-        if consent.exp <= now || consent.host != host {
+        if !self.ct_eq(consent.csrf_token.as_bytes(), form.csrf_token.as_bytes())
+            || consent.exp <= now
+            || consent.host != host
+        {
             let mut resp = html_error(
                 StatusCode::BAD_REQUEST,
                 "Invalid consent session",
@@ -579,7 +584,7 @@ fn extract_cookie(headers: &HeaderMap, name: &str) -> Option<String> {
 
 fn set_csrf_cookie(response: &mut Response, value: &str, max_age: u64) {
     if let Ok(mut cookie) = HeaderValue::from_str(&format!(
-        "{CSRF_COOKIE_NAME}={value}; Path=/oauth/authorize; HttpOnly; Secure; SameSite=Lax; Max-Age={max_age}"
+        "{CSRF_COOKIE_NAME}={value}; Path=/; HttpOnly; Secure; SameSite=None; Max-Age={max_age}"
     )) {
         cookie.set_sensitive(true);
         response.headers_mut().append(header::SET_COOKIE, cookie);

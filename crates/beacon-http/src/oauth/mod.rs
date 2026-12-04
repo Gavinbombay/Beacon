@@ -33,7 +33,7 @@ mod tests;
 const TOKEN_VERSION: &str = "bmcp1";
 const MAX_TOKEN_BYTES: usize = 8192;
 const MAX_BODY_BYTES: usize = 16 * 1024;
-const CONSENT_TTL_SECONDS: u64 = 300;
+const CONSENT_TTL_SECONDS: u64 = 900;
 const MAX_PENDING_CONSENTS: usize = 512;
 const MAX_AUTH_CODES: usize = 1024;
 const MAX_REFRESH_TOKENS: usize = 4096;
@@ -74,6 +74,7 @@ pub(super) struct RegisteredClient {
 
 #[derive(Clone)]
 pub(super) struct PendingConsent {
+    pub csrf_token: String,
     pub subject: Option<String>,
     pub host: String,
     pub client_id: String,
