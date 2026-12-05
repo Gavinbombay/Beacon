@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- Release packaging configuration (`dist-workspace.toml`, `.github/workflows/release.yml`, and `[package.metadata.binstall]` in `Cargo.toml`) targeting `Gavinbombay/homebrew-tap`, `cargo-binstall`, and shell installer downloads.
+- Community and repository health files: `CONTRIBUTING.md`, root `SECURITY.md`, GitHub issue templates (`bug_report.yml`, `feature_request.yml`, `benchmark_receipt.yml`), and pull request template.
+- Quickstart install options in `README.md` for Homebrew, `cargo-binstall`, and the shell installer alongside source builds.
+
 ## v0.2.0
 
 ### Added

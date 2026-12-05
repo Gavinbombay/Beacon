@@ -4,6 +4,17 @@ name = "beacon"
 version = "0.2.0"
 edition = "2021"
 rust-version = "1.98"
+repository = "https://github.com/Gavinbombay/Beacon"
+homepage = "https://github.com/Gavinbombay/Beacon"
+description = "A Rust edge server where sites are database rows: reverse proxy, static hosting, TLS, DNS, and an admin API backed by PostgreSQL."
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/beacon-{ target }{ archive-suffix }"
+bin-dir = "beacon-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "txz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-fmt = "zip"
 
 [features]
 default = []
@@ -92,6 +103,10 @@ tokio-rustls = { workspace = true }
 [profile.release]
 opt-level = 3
 lto = true
+
+[profile.dist]
+inherits = "release"
+lto = "thin"
 
 [dev-dependencies]
 tower = { workspace = true, features = ["util"] }

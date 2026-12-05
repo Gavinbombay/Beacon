@@ -78,11 +78,33 @@ Captured text is committed beside each image. Regenerate with `python3 -B docs/t
 
 ## Quickstart
 
+### Install a prebuilt binary
+
+**Homebrew (macOS and Linux):**
+
+```sh
+brew install Gavinbombay/tap/beacon
+```
+
+**Cargo Binstall:**
+
+```sh
+cargo binstall beacon
+```
+
+**Shell installer (Linux and macOS):**
+
+```sh
+curl -fsSL https://github.com/Gavinbombay/Beacon/releases/latest/download/beacon-installer.sh | sh
+```
+
+### Build from source
+
 Use Rust and Cargo 1.98.1, provision a PostgreSQL database, and populate the dependency cache before an offline build:
 
 ```sh
-git clone https://github.com/Gavinbombay/beacon
-cd beacon
+git clone https://github.com/Gavinbombay/Beacon
+cd Beacon
 sh ./check-toolchain.sh
 cargo build --locked --offline --release
 # Supply BEACON_CONFIG_JSON using the configuration shape below.
