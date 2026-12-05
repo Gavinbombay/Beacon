@@ -2,6 +2,7 @@ use super::{
     canonical_resource, canonicalize_resource_url, escape_html, now_seconds, random_token_b64url,
     sha256_bytes, AuthCodeRecord, OAuthProvider, PendingConsent, CONSENT_TTL_SECONDS,
     CSRF_COOKIE_NAME, MAX_AUTH_CODES, MAX_BODY_BYTES, MAX_PENDING_CONSENTS,
+    MAX_PENDING_CONSENTS_PER_IP,
 };
 use axum::{
     body::to_bytes,
@@ -217,12 +218,37 @@ impl OAuthProvider {
                 "Could not initialize authorization consent.",
             );
         };
+        let peer_ip = req
+            .extensions()
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|peer| self.auth.login_source(peer.0.ip(), req.headers()));
         let csrf_hash = sha256_bytes(csrf_token.as_bytes());
         let now = now_seconds();
 
         {
             let mut state = self.state.write().unwrap();
             state.prune(now);
+            if let Some(ip) = peer_ip {
+                while state
+                    .pending_consents
+                    .values()
+                    .filter(|c| c.peer_ip == Some(ip))
+                    .count()
+                    >= MAX_PENDING_CONSENTS_PER_IP
+                {
+                    let oldest_key = state
+                        .pending_consents
+                        .iter()
+                        .filter(|(_, c)| c.peer_ip == Some(ip))
+                        .min_by_key(|(_, c)| c.exp)
+                        .map(|(k, _)| *k);
+                    if let Some(k) = oldest_key {
+                        state.pending_consents.remove(&k);
+                    } else {
+                        break;
+                    }
+                }
+            }
             if state.pending_consents.len() >= MAX_PENDING_CONSENTS {
                 return html_error(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -233,6 +259,7 @@ impl OAuthProvider {
             state.pending_consents.insert(
                 csrf_hash,
                 PendingConsent {
+                    peer_ip,
                     csrf_token: csrf_token.clone(),
                     subject: subject.clone(),
                     host: host.to_string(),
@@ -435,7 +462,11 @@ impl OAuthProvider {
             let username = form.username.as_deref().unwrap_or("");
             let password = form.password.as_deref().unwrap_or("");
             let verified = match login_source {
-                Some(source) => self.auth.verify_credentials(username, password, source).await,
+                Some(source) => {
+                    self.auth
+                        .verify_credentials(username, password, source)
+                        .await
+                }
                 None => false,
             };
             if !verified {

@@ -3,8 +3,8 @@ compile_error!("test-seams is restricted to debug test builds");
 
 use anyhow::Result;
 use beacon_core::{
-    AuditLog, McpPublishConfig, OperationRecord, PersistedOAuthClient, PersistedRefreshToken,
-    Site, SiteExposure,
+    AuditLog, McpPublishConfig, OperationRecord, PersistedOAuthClient, PersistedRefreshToken, Site,
+    SiteExposure,
 };
 use chrono::{DateTime, Utc};
 use sqlx_core::{pool::Pool, row::Row};
@@ -224,10 +224,7 @@ impl Store {
                 "duplicate key value violates unique constraint \"sites_domain_canonical_sub\""
             );
         }
-        let mcp_json = mcp
-            .as_ref()
-            .map(serde_json::to_value)
-            .transpose()?;
+        let mcp_json = mcp.as_ref().map(serde_json::to_value).transpose()?;
 
         sqlx_core::query::query(
             "INSERT INTO sites (id, domain, subdomain, handler_type, handler_config, tls_enabled, status, exposure, mcp_config, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $9, $9)",
@@ -538,6 +535,21 @@ impl Store {
         Ok(())
     }
 
+    pub async fn consume_oauth_refresh_token(
+        &self,
+        token_hash: &[u8],
+        now_secs: u64,
+    ) -> Result<bool> {
+        let res = sqlx_core::query::query(
+            "UPDATE oauth_refresh_tokens SET revoked = TRUE WHERE token_hash = $1 AND revoked = FALSE AND exp > $2",
+        )
+        .bind(token_hash)
+        .bind(now_secs as i64)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected() == 1)
+    }
+
     pub async fn revoke_oauth_refresh_family(&self, family_id: &[u8]) -> Result<()> {
         sqlx_core::query::query(
             "UPDATE oauth_refresh_tokens SET revoked = TRUE WHERE family_id = $1",
@@ -599,7 +611,9 @@ fn mode_str(m: beacon_forward::ForwardMode) -> &'static str {
 }
 
 fn map_site(row: sqlx_postgres::PgRow) -> Site {
-    let exposure_raw: String = row.try_get("exposure").unwrap_or_else(|_| "lan".to_string());
+    let exposure_raw: String = row
+        .try_get("exposure")
+        .unwrap_or_else(|_| "lan".to_string());
     let mcp_raw: Option<serde_json::Value> = row.try_get("mcp_config").ok().flatten();
     let mcp = mcp_raw.and_then(|v| serde_json::from_value::<McpPublishConfig>(v).ok());
     Site {

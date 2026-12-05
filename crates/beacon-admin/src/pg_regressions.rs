@@ -157,7 +157,9 @@ async fn public_status(state: &AdminState) -> StatusCode {
             axum::http::Request::builder()
                 .uri("/")
                 .header("host", "example.com")
-                .extension(ConnectInfo("127.0.0.1:40000".parse::<std::net::SocketAddr>().unwrap()))
+                .extension(ConnectInfo(
+                    "127.0.0.1:40000".parse::<std::net::SocketAddr>().unwrap(),
+                ))
                 .body(Body::empty())
                 .unwrap(),
         )

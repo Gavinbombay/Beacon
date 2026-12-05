@@ -7,7 +7,9 @@ use axum::{
     response::Response,
 };
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use beacon_core::{AuthManager, McpPublishConfig, OAuthConfig, ProxyConfig, Site, SiteExposure, SsoConfig};
+use beacon_core::{
+    AuthManager, McpPublishConfig, OAuthConfig, ProxyConfig, Site, SiteExposure, SsoConfig,
+};
 use futures_util::{SinkExt, StreamExt, TryStreamExt};
 use hyper_util::rt::TokioIo;
 use serde::Serialize;
@@ -365,8 +367,7 @@ impl Router {
         }
 
         if req.uri().path() == "/metrics" && self.metrics_enabled {
-            if let Err(resp) =
-                mcp::check_lan_exposure(req.headers(), req.extensions(), &self.proxy)
+            if let Err(resp) = mcp::check_lan_exposure(req.headers(), req.extensions(), &self.proxy)
             {
                 return Ok(resp);
             }
@@ -549,7 +550,10 @@ impl Router {
             }
         }
 
-        let max_req = self.proxy.max_request_body_bytes.min(mcp::MAX_MCP_REQUEST_BYTES);
+        let max_req = self
+            .proxy
+            .max_request_body_bytes
+            .min(mcp::MAX_MCP_REQUEST_BYTES);
         let mut body_bytes = match to_bytes(body, max_req).await {
             Ok(bytes) => bytes,
             Err(_) => {
@@ -2292,7 +2296,9 @@ mod tests {
             .uri("/")
             .header(header::HOST, "lan.example.com")
             .extension(axum::extract::ConnectInfo(
-                "203.0.113.10:40000".parse::<std::net::SocketAddr>().unwrap(),
+                "203.0.113.10:40000"
+                    .parse::<std::net::SocketAddr>()
+                    .unwrap(),
             ))
             .body(Body::empty())
             .unwrap();
@@ -2322,9 +2328,10 @@ mod tests {
             .uri("/")
             .header(header::HOST, "lan.example.com")
             .header("cf-ray", "abc123")
-            .extension(axum::extract::ConnectInfo(
-                "10.0.0.50:40000".parse::<std::net::SocketAddr>().unwrap(),
-            ))
+            .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                [10, 1, 2, 50],
+                40000,
+            ))))
             .body(Body::empty())
             .unwrap();
         assert_eq!(
@@ -2336,9 +2343,10 @@ mod tests {
         let ok_lan = Request::builder()
             .uri("/")
             .header(header::HOST, "lan.example.com")
-            .extension(axum::extract::ConnectInfo(
-                "10.0.0.50:40000".parse::<std::net::SocketAddr>().unwrap(),
-            ))
+            .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                [10, 1, 2, 50],
+                40000,
+            ))))
             .body(Body::empty())
             .unwrap();
         assert_eq!(
@@ -2351,7 +2359,9 @@ mod tests {
             .uri("/metrics")
             .header(header::HOST, "lan.example.com")
             .extension(axum::extract::ConnectInfo(
-                "203.0.113.10:40000".parse::<std::net::SocketAddr>().unwrap(),
+                "203.0.113.10:40000"
+                    .parse::<std::net::SocketAddr>()
+                    .unwrap(),
             ))
             .body(Body::empty())
             .unwrap();
@@ -2501,7 +2511,9 @@ mod tests {
         }]);
 
         let pub_peer = axum::extract::ConnectInfo(
-            "203.0.113.50:44444".parse::<std::net::SocketAddr>().unwrap(),
+            "203.0.113.50:44444"
+                .parse::<std::net::SocketAddr>()
+                .unwrap(),
         );
 
         // 1. Public MCP surface fail-closed on non-MCP/non-OAuth paths
@@ -2607,8 +2619,9 @@ mod tests {
 
         // PKCE S256
         let verifier = "test-verifier-string-with-sufficient-entropy-0123456789";
-        let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
-            .encode(ring::digest::digest(&ring::digest::SHA256, verifier.as_bytes()));
+        let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+            ring::digest::digest(&ring::digest::SHA256, verifier.as_bytes()),
+        );
 
         let auth_query = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("response_type", "code")
@@ -2638,9 +2651,13 @@ mod tests {
             .next()
             .unwrap()
             .to_string();
-        let consent_html =
-            String::from_utf8(to_bytes(consent_resp.into_body(), 32768).await.unwrap().to_vec())
-                .unwrap();
+        let consent_html = String::from_utf8(
+            to_bytes(consent_resp.into_body(), 32768)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
         let csrf_token = consent_html
             .split("name=\"csrf_token\" value=\"")
             .nth(1)
@@ -2775,7 +2792,9 @@ mod tests {
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::ACCEPT, "application/json")
             .extension(pub_peer)
-            .body(Body::from(r#"{"jsonrpc":"2.0","id":9,"method":"tools/list"}"#))
+            .body(Body::from(
+                r#"{"jsonrpc":"2.0","id":9,"method":"tools/list"}"#,
+            ))
             .unwrap();
         let list_json_resp = router.handle(list_json_req).await.unwrap();
         assert_eq!(list_json_resp.status(), StatusCode::OK);
@@ -2802,7 +2821,9 @@ mod tests {
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::ACCEPT, "text/event-stream")
             .extension(pub_peer)
-            .body(Body::from(r#"{"jsonrpc":"2.0","id":10,"method":"tools/list"}"#))
+            .body(Body::from(
+                r#"{"jsonrpc":"2.0","id":10,"method":"tools/list"}"#,
+            ))
             .unwrap();
         let list_sse_resp = router.handle(list_sse_req).await.unwrap();
         assert_eq!(list_sse_resp.status(), StatusCode::OK);
@@ -2813,9 +2834,13 @@ mod tests {
                 .and_then(|v| v.to_str().ok()),
             Some("sess-sse-1")
         );
-        let sse_text =
-            String::from_utf8(to_bytes(list_sse_resp.into_body(), 8192).await.unwrap().to_vec())
-                .unwrap();
+        let sse_text = String::from_utf8(
+            to_bytes(list_sse_resp.into_body(), 8192)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
         assert!(sse_text.contains("\"bootstrap\""));
         assert!(!sse_text.contains("dispatch_run"));
 
@@ -2828,7 +2853,7 @@ mod tests {
         let router = Router::new(ProxyConfig::default());
         router.update_sites(vec![Site {
             id: Default::default(),
-            domain: "thaladex.app".into(),
+            domain: "edge.test".into(),
             subdomain: "streamline".into(),
             handler_type: "redirect".into(),
             handler_config: serde_json::json!({"to": "https://example.org"}),
@@ -2840,14 +2865,14 @@ mod tests {
             updated_at: Default::default(),
         }]);
 
-        // Domain fronting: SNI is mcp-streamline.thaladex.app, Host is streamline.thaladex.app
+        // Domain fronting: SNI is mcp-streamline.edge.test, Host is streamline.edge.test
         let fronted = Request::builder()
             .uri("/")
-            .header(header::HOST, "streamline.thaladex.app")
+            .header(header::HOST, "streamline.edge.test")
             .extension(axum::extract::ConnectInfo(
                 "127.0.0.1:40000".parse::<std::net::SocketAddr>().unwrap(),
             ))
-            .extension(TlsServerName(Some("mcp-streamline.thaladex.app".into())))
+            .extension(TlsServerName(Some("mcp-streamline.edge.test".into())))
             .body(Body::empty())
             .unwrap();
         assert_eq!(
@@ -2858,11 +2883,11 @@ mod tests {
         // Matching SNI and Host from LAN succeeds
         let matched = Request::builder()
             .uri("/")
-            .header(header::HOST, "streamline.thaladex.app")
+            .header(header::HOST, "streamline.edge.test")
             .extension(axum::extract::ConnectInfo(
                 "127.0.0.1:40000".parse::<std::net::SocketAddr>().unwrap(),
             ))
-            .extension(TlsServerName(Some("streamline.thaladex.app".into())))
+            .extension(TlsServerName(Some("streamline.edge.test".into())))
             .body(Body::empty())
             .unwrap();
         assert_eq!(
@@ -2948,9 +2973,8 @@ mod tests {
             updated_at: Default::default(),
         }]);
 
-        let lan_peer = axum::extract::ConnectInfo(
-            "127.0.0.1:40000".parse::<std::net::SocketAddr>().unwrap(),
-        );
+        let lan_peer =
+            axum::extract::ConnectInfo("127.0.0.1:40000".parse::<std::net::SocketAddr>().unwrap());
 
         // 1. bootstrap({}) automatically receives slim=true at upstream
         let req1 = Request::builder()

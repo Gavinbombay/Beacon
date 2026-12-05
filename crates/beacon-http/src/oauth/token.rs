@@ -1,7 +1,7 @@
 use super::{
     canonicalize_resource_url, json_no_store, now_seconds, oauth_error, random_token_b64url,
-    sha256_bytes, AccessTokenClaims, OAuthProvider, PersistedRefreshToken, RefreshTokenRecord, MAX_BODY_BYTES,
-    MAX_REFRESH_TOKENS,
+    sha256_bytes, AccessTokenClaims, OAuthProvider, PersistedRefreshToken, RefreshTokenRecord,
+    MAX_BODY_BYTES, MAX_REFRESH_TOKENS,
 };
 use axum::{
     body::to_bytes,
@@ -105,9 +105,18 @@ impl OAuthProvider {
         }
     }
 
-    async fn exchange_auth_code(&self, host: &str, client_id: &str, form: &TokenRequest) -> Response {
+    async fn exchange_auth_code(
+        &self,
+        host: &str,
+        client_id: &str,
+        form: &TokenRequest,
+    ) -> Response {
         let Some(code) = form.code.as_deref().filter(|s| !s.is_empty()) else {
-            return oauth_error(StatusCode::BAD_REQUEST, "invalid_request", "code is required");
+            return oauth_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "code is required",
+            );
         };
         let Some(redirect_uri) = form.redirect_uri.as_deref().filter(|s| !s.is_empty()) else {
             return oauth_error(
@@ -142,13 +151,10 @@ impl OAuthProvider {
             state.prune(now);
 
             match state.auth_codes.get_mut(&code_hash) {
-                None => Err((
-                    "invalid_grant",
-                    "authorization code is invalid or expired",
-                )),
+                None => Err(("invalid_grant", "authorization code is invalid or expired")),
                 Some(record) if record.used => {
                     let family = record.family_id;
-                    state.revoke_family(family, now);
+                    state.revoke_family(family, now, self.access_token_ttl_seconds);
                     replay_family = Some(family);
                     Err(("invalid_grant", "authorization code has already been used"))
                 }
@@ -207,7 +213,8 @@ impl OAuthProvider {
             Err((err, desc)) => return oauth_error(StatusCode::BAD_REQUEST, err, desc),
         };
 
-        self.issue_token_pair(host, client_id, &subject, &resource, &scope, family_id, now).await
+        self.issue_token_pair(host, client_id, &subject, &resource, &scope, family_id, now)
+            .await
     }
 
     async fn exchange_refresh_token(
@@ -236,7 +243,7 @@ impl OAuthProvider {
                 None => Err(("invalid_grant", "refresh token is invalid or expired")),
                 Some(record) if record.used => {
                     let family = record.family_id;
-                    state.revoke_family(family, now);
+                    state.revoke_family(family, now, self.access_token_ttl_seconds);
                     replay_family = Some(family);
                     Err((
                         "invalid_grant",
@@ -288,23 +295,11 @@ impl OAuthProvider {
                     };
 
                     record.used = true;
-                    let rotated_old = PersistedRefreshToken {
-                        token_hash: rt_hash,
-                        family_id: record.family_id,
-                        subject: record.subject.clone(),
-                        client_id: record.client_id.clone(),
-                        resource: record.resource.clone(),
-                        scope: record.scope.clone(),
-                        exp: record.exp as i64,
-                        revoked: true,
-                        created_at: record.created_at as i64,
-                    };
                     Ok((
                         record.subject.clone(),
                         effective_scope,
                         record.resource.clone(),
                         record.family_id,
-                        rotated_old,
                     ))
                 }
             }
@@ -317,14 +312,36 @@ impl OAuthProvider {
                 }
             }
         }
-        let (subject, scope, resource, family_id, rotated_old) = match outcome {
+        let (subject, scope, resource, family_id) = match outcome {
             Ok(v) => v,
             Err((err, desc)) => return oauth_error(StatusCode::BAD_REQUEST, err, desc),
         };
 
         if let Some(ref store) = self.persistence {
-            if let Err(err) = store.upsert_refresh_token(rotated_old).await {
-                tracing::warn!("failed to persist rotated refresh token tombstone: {err}");
+            match store.consume_refresh_token(rt_hash, now as i64).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    {
+                        let mut state = self.state.write().unwrap();
+                        state.revoke_family(family_id, now, self.access_token_ttl_seconds);
+                    }
+                    if let Err(err) = store.revoke_refresh_family(family_id).await {
+                        tracing::warn!("failed to persist oauth family revocation: {err}");
+                    }
+                    return oauth_error(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_grant",
+                        "refresh token reuse detected; token family revoked",
+                    );
+                }
+                Err(err) => {
+                    tracing::error!("failed to consume persisted oauth refresh token: {err}");
+                    return oauth_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "server_error",
+                        "could not rotate refresh token",
+                    );
+                }
             }
         }
 
@@ -354,6 +371,7 @@ impl OAuthProvider {
             iat: now,
             exp: access_exp,
             jti,
+            fam: Some(family_id),
         };
 
         let Ok(access_token) = self.sign_access_token(&claims) else {

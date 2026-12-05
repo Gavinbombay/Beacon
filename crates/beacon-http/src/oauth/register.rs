@@ -1,7 +1,7 @@
 use super::{
     json_no_store, now_seconds, oauth_error, random_token_b64url, OAuthProvider,
-    PersistedOAuthClient, RateBucket, RegisteredClient, MAX_BODY_BYTES, MAX_REGISTER_SOURCES, REGISTER_LIMIT_PER_WINDOW,
-    REGISTER_WINDOW_SECONDS,
+    PersistedOAuthClient, RateBucket, RegisteredClient, MAX_BODY_BYTES, MAX_REGISTER_SOURCES,
+    REGISTER_LIMIT_PER_WINDOW, REGISTER_WINDOW_SECONDS,
 };
 use axum::{
     body::to_bytes,
@@ -167,16 +167,34 @@ impl OAuthProvider {
             redirect_uris: deduped_uris.clone(),
         };
 
-        {
-            let state = self.state.read().unwrap();
-            if state.clients.len() >= self.max_registered_clients {
+        struct RegistrationSlotGuard<'a> {
+            state: &'a std::sync::RwLock<super::OAuthState>,
+            active: bool,
+        }
+        impl Drop for RegistrationSlotGuard<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    let mut state = self.state.write().unwrap();
+                    state.pending_registrations = state.pending_registrations.saturating_sub(1);
+                }
+            }
+        }
+
+        let mut slot_guard = {
+            let mut state = self.state.write().unwrap();
+            if state.clients.len() + state.pending_registrations >= self.max_registered_clients {
                 return oauth_error(
                     StatusCode::TOO_MANY_REQUESTS,
                     "invalid_client_metadata",
                     "maximum registered clients reached",
                 );
             }
-        }
+            state.pending_registrations += 1;
+            RegistrationSlotGuard {
+                state: &self.state,
+                active: true,
+            }
+        };
 
         if let Some(ref store) = self.persistence {
             let persisted = PersistedOAuthClient {
@@ -197,13 +215,8 @@ impl OAuthProvider {
 
         {
             let mut state = self.state.write().unwrap();
-            if state.clients.len() >= self.max_registered_clients {
-                return oauth_error(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "invalid_client_metadata",
-                    "maximum registered clients reached",
-                );
-            }
+            state.pending_registrations = state.pending_registrations.saturating_sub(1);
+            slot_guard.active = false;
             state.clients.insert(client_id.clone(), client);
         }
 
@@ -315,7 +328,9 @@ pub(super) fn validate_redirect_uri(raw: &str) -> Result<(), &'static str> {
                         return Err("non-loopback redirect_uri must use https");
                     }
                     if is_disallowed_ipv4(v4) {
-                        return Err("redirect_uri must not target private or reserved IP addresses");
+                        return Err(
+                            "redirect_uri must not target private or reserved IP addresses",
+                        );
                     }
                     Ok(())
                 }
@@ -330,7 +345,9 @@ pub(super) fn validate_redirect_uri(raw: &str) -> Result<(), &'static str> {
                         return Err("non-loopback redirect_uri must use https");
                     }
                     if is_disallowed_ipv6(v6_canon) {
-                        return Err("redirect_uri must not target private or reserved IP addresses");
+                        return Err(
+                            "redirect_uri must not target private or reserved IP addresses",
+                        );
                     }
                     Ok(())
                 }

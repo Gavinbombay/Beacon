@@ -83,7 +83,9 @@ fn request(host: &str, path: &str) -> axum::http::request::Builder {
     Request::builder()
         .uri(path)
         .header(header::HOST, host)
-        .extension(ConnectInfo("127.0.0.1:40000".parse::<SocketAddr>().unwrap()))
+        .extension(ConnectInfo(
+            "127.0.0.1:40000".parse::<SocketAddr>().unwrap(),
+        ))
 }
 
 fn portal_post(path: &str) -> axum::http::request::Builder {
@@ -749,8 +751,9 @@ async fn websocket_upstream_receives_only_verified_identity() {
             .unwrap()
             .into_parts();
         let mut req = Request::from_parts(parts, Body::empty());
-        req.extensions_mut()
-            .insert(ConnectInfo("127.0.0.1:40000".parse::<SocketAddr>().unwrap()));
+        req.extensions_mut().insert(ConnectInfo(
+            "127.0.0.1:40000".parse::<SocketAddr>().unwrap(),
+        ));
         req.headers_mut()
             .insert("x-ecosystem-user", "fake".parse().unwrap());
         req

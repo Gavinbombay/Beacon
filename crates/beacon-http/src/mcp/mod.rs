@@ -77,7 +77,11 @@ pub(crate) fn forbidden_response(message: &str) -> Response {
         .expect("static forbidden response")
 }
 
-pub(crate) fn unauthorized_mcp_response(host: &str, www_authenticate: &str, description: &str) -> Response {
+pub(crate) fn unauthorized_mcp_response(
+    host: &str,
+    www_authenticate: &str,
+    description: &str,
+) -> Response {
     let _ = host;
     let body = json!({
         "error": "invalid_token",
@@ -132,7 +136,9 @@ pub(crate) fn rewrite_upstream_auth(
             .body(Body::from("Invalid upstream bearer env configuration"))
             .expect("503 response"));
     }
-    let token = std::env::var(env_name).ok().filter(|v| !v.trim().is_empty());
+    let token = std::env::var(env_name)
+        .ok()
+        .filter(|v| !v.trim().is_empty());
     let Some(token) = token else {
         return Err(Response::builder()
             .status(StatusCode::SERVICE_UNAVAILABLE)
@@ -406,7 +412,10 @@ pub(crate) fn filter_tools_list_value(value: &mut Value, allowlist: &[String]) {
 }
 
 /// Filter a JSON `tools/list` response body. Fails closed on parse error.
-pub(crate) fn filter_json_tools_list_body(body: &[u8], allowlist: &[String]) -> Result<Vec<u8>, ()> {
+pub(crate) fn filter_json_tools_list_body(
+    body: &[u8],
+    allowlist: &[String],
+) -> Result<Vec<u8>, ()> {
     let mut parsed: Value = serde_json::from_slice(body).map_err(|_| ())?;
     filter_tools_list_value(&mut parsed, allowlist);
     serde_json::to_vec(&parsed).map_err(|_| ())
@@ -473,14 +482,20 @@ mod tests {
 
     #[test]
     fn lan_ip_handles_ipv4_ipv6_and_ipv4_mapped_ipv6() {
-        assert!(is_lan_ip("127.0.0.1".parse().unwrap()));
-        assert!(is_lan_ip("10.0.0.250".parse().unwrap()));
-        assert!(is_lan_ip("192.168.1.5".parse().unwrap()));
-        assert!(is_lan_ip("172.16.0.1".parse().unwrap()));
+        assert!(is_lan_ip(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)));
+        assert!(is_lan_ip(IpAddr::V4(std::net::Ipv4Addr::new(10, 1, 2, 3))));
+        assert!(is_lan_ip(IpAddr::V4(std::net::Ipv4Addr::new(
+            192, 168, 1, 5
+        ))));
+        assert!(is_lan_ip(IpAddr::V4(std::net::Ipv4Addr::new(
+            172, 16, 0, 1
+        ))));
         assert!(is_lan_ip("::1".parse().unwrap()));
         assert!(is_lan_ip("fd12:3456:789a::1".parse().unwrap()));
         assert!(is_lan_ip("fe80::1".parse().unwrap()));
-        assert!(is_lan_ip("::ffff:10.0.0.5".parse().unwrap()));
+        assert!(is_lan_ip(IpAddr::V6(
+            std::net::Ipv4Addr::new(10, 1, 2, 5).to_ipv6_mapped()
+        )));
 
         assert!(!is_lan_ip("203.0.113.1".parse().unwrap()));
         assert!(!is_lan_ip("8.8.8.8".parse().unwrap()));
@@ -496,7 +511,7 @@ mod tests {
         assert!(check_lan_exposure(&headers, &empty_ext, &proxy).is_err());
 
         let mut lan_ext = Extensions::new();
-        lan_ext.insert(ConnectInfo("10.0.0.5:12345".parse::<SocketAddr>().unwrap()));
+        lan_ext.insert(ConnectInfo(SocketAddr::from(([10, 1, 2, 5], 12345))));
         assert!(check_lan_exposure(&headers, &lan_ext, &proxy).is_ok());
 
         for hdr in ["cf-ray", "cf-connecting-ip", "x-beacon-public-ingress"] {
@@ -579,7 +594,8 @@ mod tests {
         assert_eq!(rewritten["params"]["arguments"]["limit"], json!(10));
 
         // Omitted arguments -> creates arguments object and injects defaults
-        let omitted = br#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"bootstrap"}}"#;
+        let omitted =
+            br#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"bootstrap"}}"#;
         let insp2 = inspect_mcp_post_body(omitted, None, Some(&defaults)).unwrap();
         let rewritten2: Value = serde_json::from_slice(&insp2.rewritten_body.unwrap()).unwrap();
         assert_eq!(rewritten2["params"]["arguments"]["slim"], json!(true));

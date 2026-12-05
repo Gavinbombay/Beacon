@@ -330,7 +330,6 @@ impl SsoConfig {
     }
 }
 
-
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OAuthConfig {
@@ -628,7 +627,6 @@ mod config_tests {
             );
         }
     }
-
 
     #[test]
     fn oauth_config_defaults_and_redacts_secret() {

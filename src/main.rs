@@ -102,6 +102,15 @@ impl OAuthPersistence for StoreOAuthPersistence {
         })
     }
 
+    fn consume_refresh_token(&self, token_hash: [u8; 32], now: i64) -> BoxFuture<'_, Result<bool>> {
+        let store = Arc::clone(&self.store);
+        Box::pin(async move {
+            store
+                .consume_oauth_refresh_token(&token_hash, now.max(0) as u64)
+                .await
+        })
+    }
+
     fn revoke_refresh_family(&self, family_id: uuid::Uuid) -> BoxFuture<'_, Result<()>> {
         let store = Arc::clone(&self.store);
         Box::pin(async move {

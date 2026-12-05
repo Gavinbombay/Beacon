@@ -35,6 +35,7 @@ const MAX_TOKEN_BYTES: usize = 8192;
 const MAX_BODY_BYTES: usize = 16 * 1024;
 const CONSENT_TTL_SECONDS: u64 = 900;
 const MAX_PENDING_CONSENTS: usize = 512;
+const MAX_PENDING_CONSENTS_PER_IP: usize = 16;
 const MAX_AUTH_CODES: usize = 1024;
 const MAX_REFRESH_TOKENS: usize = 4096;
 const MAX_REGISTER_SOURCES: usize = 1024;
@@ -73,6 +74,11 @@ pub trait OAuthPersistence: Send + Sync {
         &self,
         token: PersistedRefreshToken,
     ) -> BoxFuture<'_, anyhow::Result<()>>;
+    fn consume_refresh_token(
+        &self,
+        token_hash: [u8; 32],
+        now: i64,
+    ) -> BoxFuture<'_, anyhow::Result<bool>>;
     fn revoke_refresh_family(&self, family_id: Uuid) -> BoxFuture<'_, anyhow::Result<()>>;
     fn prune_expired_refresh_tokens(&self, now: i64) -> BoxFuture<'_, anyhow::Result<()>>;
 }
@@ -109,6 +115,7 @@ pub(super) struct RegisteredClient {
 
 #[derive(Clone)]
 pub(super) struct PendingConsent {
+    pub peer_ip: Option<IpAddr>,
     pub csrf_token: String,
     pub subject: Option<String>,
     pub host: String,
@@ -137,6 +144,7 @@ pub(super) struct AuthCodeRecord {
 #[derive(Clone)]
 pub(super) struct RefreshTokenRecord {
     pub family_id: Uuid,
+    #[allow(dead_code)]
     pub created_at: u64,
     pub client_id: String,
     pub subject: String,
@@ -155,11 +163,13 @@ pub(super) struct RateBucket {
 #[derive(Default)]
 pub(super) struct OAuthState {
     pub clients: HashMap<String, RegisteredClient>,
+    pub pending_registrations: usize,
     pub pending_consents: HashMap<[u8; 32], PendingConsent>,
     pub auth_codes: HashMap<[u8; 32], AuthCodeRecord>,
     pub refresh_tokens: HashMap<[u8; 32], RefreshTokenRecord>,
     pub family_jtis: HashMap<Uuid, Vec<(Uuid, u64)>>,
     pub revoked_jtis: HashMap<Uuid, u64>,
+    pub revoked_families: HashMap<Uuid, u64>,
     pub register_rates: HashMap<IpAddr, RateBucket>,
 }
 
@@ -169,15 +179,18 @@ impl OAuthState {
         self.auth_codes.retain(|_, v| v.exp > now);
         self.refresh_tokens.retain(|_, v| v.exp > now);
         self.revoked_jtis.retain(|_, exp| *exp > now);
+        self.revoked_families.retain(|_, exp| *exp > now);
         self.family_jtis.retain(|_, list| {
             list.retain(|(_, exp)| *exp > now);
             !list.is_empty()
         });
     }
 
-    pub(super) fn revoke_family(&mut self, family_id: Uuid, now: u64) {
+    pub(super) fn revoke_family(&mut self, family_id: Uuid, now: u64, access_ttl: u64) {
+        let mut max_exp = now.saturating_add(access_ttl);
         for record in self.refresh_tokens.values_mut() {
             if record.family_id == family_id {
+                max_exp = max_exp.max(record.exp);
                 record.used = true;
                 record.exp = now;
             }
@@ -185,10 +198,12 @@ impl OAuthState {
         if let Some(jtis) = self.family_jtis.remove(&family_id) {
             for (jti, exp) in jtis {
                 if exp > now {
+                    max_exp = max_exp.max(exp);
                     self.revoked_jtis.insert(jti, exp);
                 }
             }
         }
+        self.revoked_families.insert(family_id, max_exp);
     }
 }
 
@@ -202,6 +217,8 @@ pub(super) struct AccessTokenClaims {
     pub iat: u64,
     pub exp: u64,
     pub jti: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fam: Option<Uuid>,
 }
 
 pub(crate) struct OAuthProvider {
@@ -273,6 +290,17 @@ impl OAuthProvider {
         let clients = store.load_clients().await?;
         let tokens = store.load_refresh_tokens().await?;
 
+        let mut clients = clients;
+        clients.sort_by_key(|c| c.created_at);
+        if clients.len() > self.max_registered_clients {
+            tracing::warn!(
+                loaded = clients.len(),
+                cap = self.max_registered_clients,
+                "persisted oauth clients exceed max_registered_clients; truncating hydrated set"
+            );
+            clients.truncate(self.max_registered_clients);
+        }
+
         let mut state = self.state.write().unwrap();
         state.prune(now);
         for c in clients {
@@ -285,10 +313,17 @@ impl OAuthProvider {
                 },
             );
         }
+        let mut family_status: HashMap<Uuid, (bool, u64)> = HashMap::new();
         for t in tokens {
             if t.exp <= now as i64 {
                 continue;
             }
+            let exp_u64 = t.exp as u64;
+            let entry = family_status.entry(t.family_id).or_insert((false, exp_u64));
+            if !t.revoked {
+                entry.0 = true;
+            }
+            entry.1 = entry.1.max(exp_u64);
             state.refresh_tokens.insert(
                 t.token_hash,
                 RefreshTokenRecord {
@@ -298,10 +333,15 @@ impl OAuthProvider {
                     subject: t.subject,
                     resource: t.resource,
                     scope: t.scope,
-                    exp: t.exp as u64,
+                    exp: exp_u64,
                     used: t.revoked,
                 },
             );
+        }
+        for (family_id, (has_active, max_exp)) in family_status {
+            if !has_active {
+                state.revoked_families.insert(family_id, max_exp);
+            }
         }
         Ok(())
     }
@@ -325,9 +365,7 @@ impl OAuthProvider {
 
     pub(crate) fn www_authenticate_header(host: &str) -> String {
         let host = normalize_host(host);
-        format!(
-            r#"Bearer resource_metadata="https://{host}/.well-known/oauth-protected-resource""#
-        )
+        format!(r#"Bearer resource_metadata="https://{host}/.well-known/oauth-protected-resource""#)
     }
 
     pub(crate) async fn handle(&self, req: Request, host: &str, mcp_path: &str) -> Response {
@@ -347,17 +385,14 @@ impl OAuthProvider {
                 self.authorization_server_metadata(&host)
             }
             (&Method::POST, "/oauth/register") => self.handle_register(req).await,
-            (&Method::GET, "/oauth/authorize") => {
-                self.handle_authorize_get(req, &host, mcp_path)
-            }
+            (&Method::GET, "/oauth/authorize") => self.handle_authorize_get(req, &host, mcp_path),
             (&Method::POST, "/oauth/authorize") => {
                 self.handle_authorize_post(req, &host, mcp_path).await
             }
             (&Method::POST, "/oauth/token") => self.handle_token(req, &host).await,
             (
                 _,
-                "/.well-known/oauth-protected-resource"
-                | "/.well-known/oauth-authorization-server",
+                "/.well-known/oauth-protected-resource" | "/.well-known/oauth-authorization-server",
             ) => method_not_allowed("GET, HEAD"),
             (_, p) if p.starts_with("/.well-known/oauth-protected-resource/") => {
                 method_not_allowed("GET, HEAD")
@@ -416,14 +451,18 @@ impl OAuthProvider {
             return Err(AuthError::Expired);
         }
 
-        if self
-            .state
-            .read()
-            .unwrap()
-            .revoked_jtis
-            .contains_key(&claims.jti)
         {
-            return Err(AuthError::Revoked);
+            let state = self.state.read().unwrap();
+            if state.revoked_jtis.contains_key(&claims.jti)
+                || claims.fam.is_some_and(|fam| {
+                    state
+                        .revoked_families
+                        .get(&fam)
+                        .is_some_and(|&exp| exp > now)
+                })
+            {
+                return Err(AuthError::Revoked);
+            }
         }
 
         let expected_canonical =
