@@ -4,12 +4,6 @@ on:
   push:
     tags:
       - "v*"
-  workflow_dispatch:
-    inputs:
-      tag:
-        description: "Release tag to build (for example, v0.2.0)"
-        required: true
-        type: string
 
 permissions:
   contents: read
@@ -101,13 +95,28 @@ jobs:
           esac
           ARCHIVE="beacon-${TARGET}.tar.xz"
           if [ "${TAG}" = "latest" ]; then
-            URL="https://github.com/${REPO}/releases/latest/download/${ARCHIVE}"
+            BASE_URL="https://github.com/${REPO}/releases/latest/download"
           else
-            URL="https://github.com/${REPO}/releases/download/${TAG}/${ARCHIVE}"
+            BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"
           fi
           TMPDIR="$(mktemp -d)"
           trap 'rm -rf "${TMPDIR}"' EXIT
-          curl -fsSL "${URL}" -o "${TMPDIR}/${ARCHIVE}"
+          curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMPDIR}/${ARCHIVE}"
+          curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMPDIR}/SHA256SUMS.txt"
+          EXPECTED="$(grep "  ${ARCHIVE}\$" "${TMPDIR}/SHA256SUMS.txt" || true)"
+          if [ -z "${EXPECTED}" ]; then
+            echo "Checksum entry for ${ARCHIVE} not found in SHA256SUMS.txt" >&2
+            exit 1
+          fi
+          printf "%s\n" "${EXPECTED}" > "${TMPDIR}/${ARCHIVE}.sha256"
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd "${TMPDIR}" && sha256sum -c "${ARCHIVE}.sha256")
+          elif command -v shasum >/dev/null 2>&1; then
+            (cd "${TMPDIR}" && shasum -a 256 -c "${ARCHIVE}.sha256")
+          else
+            echo "Neither sha256sum nor shasum is installed; cannot verify checksum" >&2
+            exit 1
+          fi
           tar -xJf "${TMPDIR}/${ARCHIVE}" -C "${TMPDIR}"
           DEST="${BEACON_INSTALL_DIR:-${HOME}/.local/bin}"
           mkdir -p "${DEST}"
@@ -116,20 +125,20 @@ jobs:
           INSTALL
           chmod +x beacon-installer.sh
 
-      - name: Create or update GitHub Release
+      - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG_NAME: ${{ inputs.tag || github.ref_name }}
+          TAG_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
           if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
-            gh release upload "${TAG_NAME}" artifacts/*.tar.xz artifacts/*.sha256 artifacts/SHA256SUMS.txt artifacts/beacon-installer.sh --clobber
-          else
-            gh release create "${TAG_NAME}" \
-              artifacts/*.tar.xz artifacts/*.sha256 artifacts/SHA256SUMS.txt artifacts/beacon-installer.sh \
-              --title "Beacon ${TAG_NAME}" \
-              --generate-notes
+            echo "Release ${TAG_NAME} already exists; refusing to overwrite published assets." >&2
+            exit 1
           fi
+          gh release create "${TAG_NAME}" \
+            artifacts/*.tar.xz artifacts/*.sha256 artifacts/SHA256SUMS.txt artifacts/beacon-installer.sh \
+            --title "Beacon ${TAG_NAME}" \
+            --generate-notes
 
   homebrew:
     name: Update Homebrew Tap
@@ -137,27 +146,42 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
+      - name: Check Homebrew tap token availability
+        id: tap_check
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -n "${HOMEBREW_TAP_TOKEN}" ]; then
+            echo "enabled=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "enabled=false" >> "${GITHUB_OUTPUT}"
+            echo "HOMEBREW_TAP_TOKEN is not configured; skipping Homebrew tap update."
+          fi
+
       - uses: actions/download-artifact@v4
+        if: steps.tap_check.outputs.enabled == 'true'
         with:
           path: artifacts
           merge-multiple: true
 
+      - uses: actions/checkout@v4
+        if: steps.tap_check.outputs.enabled == 'true'
+        with:
+          repository: Gavinbombay/homebrew-tap
+          path: tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+
       - name: Update Gavinbombay/homebrew-tap formula
+        if: steps.tap_check.outputs.enabled == 'true'
         env:
-          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           TAG_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          if [ -z "${HOMEBREW_TAP_TOKEN}" ]; then
-            echo "HOMEBREW_TAP_TOKEN is not configured; skipping Homebrew tap update."
-            exit 0
-          fi
           VERSION="${TAG_NAME#v}"
           SHA_MAC_ARM="$(awk '{print $1}' artifacts/beacon-aarch64-apple-darwin.tar.xz.sha256)"
           SHA_MAC_X64="$(awk '{print $1}' artifacts/beacon-x86_64-apple-darwin.tar.xz.sha256)"
           SHA_LIN_ARM="$(awk '{print $1}' artifacts/beacon-aarch64-unknown-linux-gnu.tar.xz.sha256)"
           SHA_LIN_X64="$(awk '{print $1}' artifacts/beacon-x86_64-unknown-linux-gnu.tar.xz.sha256)"
-          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/Gavinbombay/homebrew-tap.git" tap
           mkdir -p tap/Formula
           sed 's/^          //' <<FORMULA > tap/Formula/beacon.rb
           class Beacon < Formula
