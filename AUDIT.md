@@ -17,6 +17,19 @@ The full run covered the repository source and its then-current README, document
 
 The retained lane package contains the reconnaissance, hunting, architecture, empty `findings.json`, record-verification, `REPORT.md` and complete `run-metadata.json` artifacts. The final audit report records that the unmodified findings and coverage validators and their self-tests passed. These internal artifacts are not published in this repository; this document is their public summary.
 
+## 2026-12-05 Codex Luna Audit (v0.2.0 Public MCP, OAuth 2.1, TLS SNI)
+
+A follow-up independent security audit completed on **2026-12-05** against the `v0.2.0` runtime changes (`origin/main..bdc5ea6`) using Codex Luna (`gpt-6-luna`, `reasoning effort: high`) and the vendored [cloudflare/security-audit-skill](https://github.com/cloudflare/security-audit-skill) (`c1c8a8c1471069fb0e188eeaff69b8e8db6564a8`).
+
+- **Scope:** Public MCP sharing (`crates/beacon-http/src/mcp/mod.rs`, `web_safe` profile, default tool arguments, response budget guard, LAN/public exposure isolation), OAuth 2.1 (`authorize`, `token`, `register`, PKCE S256, consent CSRF/CSP, RFC 8707 resource binding), PostgreSQL OAuth persistence (`crates/beacon-store/src/lib.rs`, `src/main.rs`), TLS SNI vs HTTP `Host` domain-fronting enforcement (`crates/beacon-http/src/https.rs`, `crates/beacon-http/src/lib.rs`), SSO login body limits, admin API validation, and `.github/workflows/ci.yml`.
+- **Hardening commits closed during audit (`eb8e6a0`, `2354832`, `c39cbca`, `bdc5ea6`):**
+  1. Persisted OAuth access-token family revocation across restarts: required `fam` claim on access tokens, fail-closed startup hydration, `refresh_token_ttl_seconds >= access_token_ttl_seconds` validation/clamping, and tombstone expiry extension (`GREATEST(exp, now + access_token_ttl_seconds)`) on both family revocation and normal refresh rotation.
+  2. Atomic PostgreSQL refresh-token rotation: single transaction (`rotate_oauth_refresh_token`) performing conditional single-use consumption (`WHERE revoked = FALSE AND exp > $2`), replacement insertion, or full-family revocation on replay.
+  3. Concurrent Dynamic Client Registration capacity enforcement: RAII reservation guard (`pending_registrations`) under the state lock plus startup hydration cap truncation.
+  4. Pending consent pool DoS bound: per-IP cap (`MAX_PENDING_CONSENTS_PER_IP = 16`) with same-IP oldest-entry eviction ahead of the 512-entry global limit.
+- **Final verdict:** **CLEAN_PASS** (0 Critical, 0 High, 0 Medium, 0 Low, 0 Informational open findings; all 4 audit leads closed).
+- **Verification:** `cargo fmt --all -- --check`, `cargo check --workspace --tests`, and `124 passed, 0 failed` unit tests across `beacon`, `beacon-core`, `beacon-dns`, `beacon-http`, and `beacon-tls` (including 4 new regression tests for the closed leads).
+
 ## How the result changed across runs
 
 | Run | Result and subsequent work |
