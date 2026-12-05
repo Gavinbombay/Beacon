@@ -535,19 +535,52 @@ impl Store {
         Ok(())
     }
 
-    pub async fn consume_oauth_refresh_token(
+    pub async fn rotate_oauth_refresh_token(
         &self,
-        token_hash: &[u8],
+        old_token_hash: &[u8],
+        new_token: &PersistedRefreshToken,
         now_secs: u64,
     ) -> Result<bool> {
+        let mut tx = self.pool.begin().await?;
         let res = sqlx_core::query::query(
             "UPDATE oauth_refresh_tokens SET revoked = TRUE WHERE token_hash = $1 AND revoked = FALSE AND exp > $2",
         )
-        .bind(token_hash)
+        .bind(old_token_hash)
         .bind(now_secs as i64)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
-        Ok(res.rows_affected() == 1)
+        if res.rows_affected() == 1 {
+            sqlx_core::query::query(
+                r#"INSERT INTO oauth_refresh_tokens
+                       (token_hash, family_id, subject, client_id, resource, scope, exp, revoked, created_at)
+                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+                   ON CONFLICT (token_hash) DO UPDATE SET
+                       revoked = EXCLUDED.revoked,
+                       exp = EXCLUDED.exp"#,
+            )
+            .bind(&new_token.token_hash)
+            .bind(&new_token.family_id)
+            .bind(&new_token.subject)
+            .bind(&new_token.client_id)
+            .bind(&new_token.resource)
+            .bind(&new_token.scope)
+            .bind(new_token.exp as i64)
+            .bind(new_token.revoked)
+            .bind(new_token.created_at as i64)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            Ok(true)
+        } else {
+            sqlx_core::query::query(
+                "UPDATE oauth_refresh_tokens SET revoked = TRUE WHERE family_id = $1",
+            )
+            .bind(&new_token.family_id)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            Ok(false)
+        }
     }
 
     pub async fn revoke_oauth_refresh_family(&self, family_id: &[u8]) -> Result<()> {

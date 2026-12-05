@@ -74,9 +74,10 @@ pub trait OAuthPersistence: Send + Sync {
         &self,
         token: PersistedRefreshToken,
     ) -> BoxFuture<'_, anyhow::Result<()>>;
-    fn consume_refresh_token(
+    fn rotate_refresh_token(
         &self,
-        token_hash: [u8; 32],
+        old_token_hash: [u8; 32],
+        new_token: PersistedRefreshToken,
         now: i64,
     ) -> BoxFuture<'_, anyhow::Result<bool>>;
     fn revoke_refresh_family(&self, family_id: Uuid) -> BoxFuture<'_, anyhow::Result<()>>;
@@ -217,8 +218,7 @@ pub(super) struct AccessTokenClaims {
     pub iat: u64,
     pub exp: u64,
     pub jti: Uuid,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub fam: Option<Uuid>,
+    pub fam: Uuid,
 }
 
 pub(crate) struct OAuthProvider {
@@ -454,12 +454,10 @@ impl OAuthProvider {
         {
             let state = self.state.read().unwrap();
             if state.revoked_jtis.contains_key(&claims.jti)
-                || claims.fam.is_some_and(|fam| {
-                    state
-                        .revoked_families
-                        .get(&fam)
-                        .is_some_and(|&exp| exp > now)
-                })
+                || state
+                    .revoked_families
+                    .get(&claims.fam)
+                    .is_some_and(|&exp| exp > now)
             {
                 return Err(AuthError::Revoked);
             }

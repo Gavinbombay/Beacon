@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 #[cfg(test)]
 use beacon_admin::get_ui_html;
 use beacon_admin::{create_routes, AdminState, AuthManager};
@@ -102,11 +102,30 @@ impl OAuthPersistence for StoreOAuthPersistence {
         })
     }
 
-    fn consume_refresh_token(&self, token_hash: [u8; 32], now: i64) -> BoxFuture<'_, Result<bool>> {
+    fn rotate_refresh_token(
+        &self,
+        old_token_hash: [u8; 32],
+        new_token: PersistedRefreshToken,
+        now: i64,
+    ) -> BoxFuture<'_, Result<bool>> {
         let store = Arc::clone(&self.store);
         Box::pin(async move {
             store
-                .consume_oauth_refresh_token(&token_hash, now.max(0) as u64)
+                .rotate_oauth_refresh_token(
+                    &old_token_hash,
+                    &beacon_core::PersistedRefreshToken {
+                        token_hash: new_token.token_hash.to_vec(),
+                        family_id: new_token.family_id.as_bytes().to_vec(),
+                        subject: new_token.subject,
+                        client_id: new_token.client_id,
+                        resource: new_token.resource,
+                        scope: new_token.scope,
+                        exp: new_token.exp.max(0) as u64,
+                        revoked: new_token.revoked,
+                        created_at: new_token.created_at.max(0) as u64,
+                    },
+                    now.max(0) as u64,
+                )
                 .await
         })
     }
@@ -218,9 +237,10 @@ async fn main() -> Result<()> {
                 Some(oauth_persistence),
             )?,
     );
-    if let Err(e) = http_router.load_persisted_oauth().await {
-        tracing::warn!("failed to hydrate persisted OAuth state at startup: {e}");
-    }
+    http_router
+        .load_persisted_oauth()
+        .await
+        .context("failed to hydrate persisted OAuth state at startup")?;
     #[cfg(feature = "game_forward")]
     let forwards = ForwardManager::new_shared();
 

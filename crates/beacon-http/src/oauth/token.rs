@@ -213,8 +213,10 @@ impl OAuthProvider {
             Err((err, desc)) => return oauth_error(StatusCode::BAD_REQUEST, err, desc),
         };
 
-        self.issue_token_pair(host, client_id, &subject, &resource, &scope, family_id, now)
-            .await
+        self.issue_token_pair(
+            host, client_id, &subject, &resource, &scope, family_id, now, None,
+        )
+        .await
     }
 
     async fn exchange_refresh_token(
@@ -317,36 +319,17 @@ impl OAuthProvider {
             Err((err, desc)) => return oauth_error(StatusCode::BAD_REQUEST, err, desc),
         };
 
-        if let Some(ref store) = self.persistence {
-            match store.consume_refresh_token(rt_hash, now as i64).await {
-                Ok(true) => {}
-                Ok(false) => {
-                    {
-                        let mut state = self.state.write().unwrap();
-                        state.revoke_family(family_id, now, self.access_token_ttl_seconds);
-                    }
-                    if let Err(err) = store.revoke_refresh_family(family_id).await {
-                        tracing::warn!("failed to persist oauth family revocation: {err}");
-                    }
-                    return oauth_error(
-                        StatusCode::BAD_REQUEST,
-                        "invalid_grant",
-                        "refresh token reuse detected; token family revoked",
-                    );
-                }
-                Err(err) => {
-                    tracing::error!("failed to consume persisted oauth refresh token: {err}");
-                    return oauth_error(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "server_error",
-                        "could not rotate refresh token",
-                    );
-                }
-            }
-        }
-
-        self.issue_token_pair(host, client_id, &subject, &resource, &scope, family_id, now)
-            .await
+        self.issue_token_pair(
+            host,
+            client_id,
+            &subject,
+            &resource,
+            &scope,
+            family_id,
+            now,
+            Some(rt_hash),
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -359,6 +342,7 @@ impl OAuthProvider {
         scope: &str,
         family_id: Uuid,
         now: u64,
+        replace_old_hash: Option<[u8; 32]>,
     ) -> Response {
         let jti = Uuid::new_v4();
         let access_exp = now + self.access_token_ttl_seconds;
@@ -371,7 +355,7 @@ impl OAuthProvider {
             iat: now,
             exp: access_exp,
             jti,
-            fam: Some(family_id),
+            fam: family_id,
         };
 
         let Ok(access_token) = self.sign_access_token(&claims) else {
@@ -404,7 +388,33 @@ impl OAuthProvider {
                 revoked: false,
                 created_at: now as i64,
             };
-            if let Err(err) = store.upsert_refresh_token(persisted).await {
+            if let Some(old_hash) = replace_old_hash {
+                match store
+                    .rotate_refresh_token(old_hash, persisted, now as i64)
+                    .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        {
+                            let mut state = self.state.write().unwrap();
+                            state.revoke_family(family_id, now, self.access_token_ttl_seconds);
+                        }
+                        return oauth_error(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_grant",
+                            "refresh token reuse detected; token family revoked",
+                        );
+                    }
+                    Err(err) => {
+                        tracing::error!("failed to rotate persisted oauth refresh token: {err}");
+                        return oauth_error(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "server_error",
+                            "could not rotate refresh token",
+                        );
+                    }
+                }
+            } else if let Err(err) = store.upsert_refresh_token(persisted).await {
                 tracing::error!("failed to persist oauth refresh token: {err}");
                 return oauth_error(
                     StatusCode::INTERNAL_SERVER_ERROR,

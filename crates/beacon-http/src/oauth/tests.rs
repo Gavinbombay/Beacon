@@ -605,7 +605,7 @@ async fn expired_auth_code_and_bearer_error_variants() {
         iat: now_seconds().saturating_sub(4000),
         exp: now_seconds().saturating_sub(10),
         jti: Uuid::new_v4(),
-        fam: None,
+        fam: Uuid::new_v4(),
     };
     let expired_token = provider.sign_access_token(&expired_claims).unwrap();
     assert_eq!(
@@ -637,7 +637,7 @@ async fn expired_auth_code_and_bearer_error_variants() {
         iat: now_seconds(),
         exp: now_seconds() + 3600,
         jti: Uuid::new_v4(),
-        fam: None,
+        fam: Uuid::new_v4(),
     };
     let payload_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&fresh_claims).unwrap());
     let signing_input = format!("{TOKEN_VERSION}.{payload_b64}");
@@ -808,20 +808,29 @@ impl OAuthPersistence for MockPersistence {
         Box::pin(async move { Ok(()) })
     }
 
-    fn consume_refresh_token(
+    fn rotate_refresh_token(
         &self,
-        token_hash: [u8; 32],
+        old_token_hash: [u8; 32],
+        new_token: PersistedRefreshToken,
         now: i64,
     ) -> BoxFuture<'_, anyhow::Result<bool>> {
         let mut tokens = self.tokens.write().unwrap();
-        let consumed = match tokens.get_mut(&token_hash) {
+        let rotated = match tokens.get_mut(&old_token_hash) {
             Some(t) if !t.revoked && t.exp > now => {
                 t.revoked = true;
+                tokens.insert(new_token.token_hash, new_token);
                 true
             }
-            _ => false,
+            _ => {
+                for t in tokens.values_mut() {
+                    if t.family_id == new_token.family_id {
+                        t.revoked = true;
+                    }
+                }
+                false
+            }
         };
-        Box::pin(async move { Ok(consumed) })
+        Box::pin(async move { Ok(rotated) })
     }
 
     fn revoke_refresh_family(&self, family_id: Uuid) -> BoxFuture<'_, anyhow::Result<()>> {
