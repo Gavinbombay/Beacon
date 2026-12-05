@@ -544,10 +544,11 @@ impl Store {
     ) -> Result<bool> {
         let mut tx = self.pool.begin().await?;
         let res = sqlx_core::query::query(
-            "UPDATE oauth_refresh_tokens SET revoked = TRUE WHERE token_hash = $1 AND revoked = FALSE AND exp > $2",
+            "UPDATE oauth_refresh_tokens SET revoked = TRUE, exp = GREATEST(exp, $3) WHERE token_hash = $1 AND revoked = FALSE AND exp > $2",
         )
         .bind(old_token_hash)
         .bind(now_secs as i64)
+        .bind(min_revoke_exp as i64)
         .execute(&mut *tx)
         .await?;
         if res.rows_affected() == 1 {

@@ -300,6 +300,9 @@ impl OAuthProvider {
                     };
 
                     record.used = true;
+                    record.exp = record
+                        .exp
+                        .max(now.saturating_add(self.access_token_ttl_seconds));
                     Ok((
                         record.subject.clone(),
                         effective_scope,

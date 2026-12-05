@@ -819,6 +819,7 @@ impl OAuthPersistence for MockPersistence {
         let rotated = match tokens.get_mut(&old_token_hash) {
             Some(t) if !t.revoked && t.exp > now => {
                 t.revoked = true;
+                t.exp = t.exp.max(min_revoke_exp);
                 tokens.insert(new_token.token_hash, new_token);
                 true
             }
