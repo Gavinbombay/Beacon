@@ -813,6 +813,7 @@ impl OAuthPersistence for MockPersistence {
         old_token_hash: [u8; 32],
         new_token: PersistedRefreshToken,
         now: i64,
+        min_revoke_exp: i64,
     ) -> BoxFuture<'_, anyhow::Result<bool>> {
         let mut tokens = self.tokens.write().unwrap();
         let rotated = match tokens.get_mut(&old_token_hash) {
@@ -825,6 +826,7 @@ impl OAuthPersistence for MockPersistence {
                 for t in tokens.values_mut() {
                     if t.family_id == new_token.family_id {
                         t.revoked = true;
+                        t.exp = t.exp.max(min_revoke_exp);
                     }
                 }
                 false
@@ -833,10 +835,15 @@ impl OAuthPersistence for MockPersistence {
         Box::pin(async move { Ok(rotated) })
     }
 
-    fn revoke_refresh_family(&self, family_id: Uuid) -> BoxFuture<'_, anyhow::Result<()>> {
+    fn revoke_refresh_family(
+        &self,
+        family_id: Uuid,
+        min_revoke_exp: i64,
+    ) -> BoxFuture<'_, anyhow::Result<()>> {
         for t in self.tokens.write().unwrap().values_mut() {
             if t.family_id == family_id {
                 t.revoked = true;
+                t.exp = t.exp.max(min_revoke_exp);
             }
         }
         Box::pin(async move { Ok(()) })

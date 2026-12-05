@@ -107,6 +107,7 @@ impl OAuthPersistence for StoreOAuthPersistence {
         old_token_hash: [u8; 32],
         new_token: PersistedRefreshToken,
         now: i64,
+        min_revoke_exp: i64,
     ) -> BoxFuture<'_, Result<bool>> {
         let store = Arc::clone(&self.store);
         Box::pin(async move {
@@ -125,16 +126,21 @@ impl OAuthPersistence for StoreOAuthPersistence {
                         created_at: new_token.created_at.max(0) as u64,
                     },
                     now.max(0) as u64,
+                    min_revoke_exp.max(0) as u64,
                 )
                 .await
         })
     }
 
-    fn revoke_refresh_family(&self, family_id: uuid::Uuid) -> BoxFuture<'_, Result<()>> {
+    fn revoke_refresh_family(
+        &self,
+        family_id: uuid::Uuid,
+        min_revoke_exp: i64,
+    ) -> BoxFuture<'_, Result<()>> {
         let store = Arc::clone(&self.store);
         Box::pin(async move {
             store
-                .revoke_oauth_refresh_family(family_id.as_bytes())
+                .revoke_oauth_refresh_family(family_id.as_bytes(), min_revoke_exp.max(0) as u64)
                 .await
         })
     }

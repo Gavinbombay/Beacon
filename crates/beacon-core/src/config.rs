@@ -371,6 +371,10 @@ impl OAuthConfig {
             "oauth.refresh_token_ttl_seconds must be positive"
         );
         anyhow::ensure!(
+            self.refresh_token_ttl_seconds >= self.access_token_ttl_seconds,
+            "oauth.refresh_token_ttl_seconds must be at least oauth.access_token_ttl_seconds"
+        );
+        anyhow::ensure!(
             self.auth_code_ttl_seconds > 0,
             "oauth.auth_code_ttl_seconds must be positive"
         );

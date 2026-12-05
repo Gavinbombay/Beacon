@@ -79,8 +79,13 @@ pub trait OAuthPersistence: Send + Sync {
         old_token_hash: [u8; 32],
         new_token: PersistedRefreshToken,
         now: i64,
+        min_revoke_exp: i64,
     ) -> BoxFuture<'_, anyhow::Result<bool>>;
-    fn revoke_refresh_family(&self, family_id: Uuid) -> BoxFuture<'_, anyhow::Result<()>>;
+    fn revoke_refresh_family(
+        &self,
+        family_id: Uuid,
+        min_revoke_exp: i64,
+    ) -> BoxFuture<'_, anyhow::Result<()>>;
     fn prune_expired_refresh_tokens(&self, now: i64) -> BoxFuture<'_, anyhow::Result<()>>;
 }
 
@@ -258,12 +263,17 @@ impl OAuthProvider {
         let derived = ctx.finish();
         let key = hmac::Key::new(hmac::HMAC_SHA256, derived.as_ref());
 
+        let access_token_ttl_seconds = config.access_token_ttl_seconds.clamp(60, 86400);
+        let refresh_token_ttl_seconds = config
+            .refresh_token_ttl_seconds
+            .clamp(300, 7_776_000)
+            .max(access_token_ttl_seconds);
         Ok(Self {
             auth,
             sso,
             key,
-            access_token_ttl_seconds: config.access_token_ttl_seconds.clamp(60, 86400),
-            refresh_token_ttl_seconds: config.refresh_token_ttl_seconds.clamp(300, 7_776_000),
+            access_token_ttl_seconds,
+            refresh_token_ttl_seconds,
             auth_code_ttl_seconds: config.auth_code_ttl_seconds.clamp(15, 600),
             max_registered_clients: config.max_registered_clients.clamp(1, 4096),
             persistence: None,

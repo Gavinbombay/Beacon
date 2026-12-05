@@ -203,7 +203,10 @@ impl OAuthProvider {
 
         if let Some(family) = replay_family {
             if let Some(ref store) = self.persistence {
-                if let Err(err) = store.revoke_refresh_family(family).await {
+                if let Err(err) = store
+                    .revoke_refresh_family(family, (now + self.access_token_ttl_seconds) as i64)
+                    .await
+                {
                     tracing::warn!("failed to persist oauth family revocation: {err}");
                 }
             }
@@ -309,7 +312,10 @@ impl OAuthProvider {
 
         if let Some(family) = replay_family {
             if let Some(ref store) = self.persistence {
-                if let Err(err) = store.revoke_refresh_family(family).await {
+                if let Err(err) = store
+                    .revoke_refresh_family(family, (now + self.access_token_ttl_seconds) as i64)
+                    .await
+                {
                     tracing::warn!("failed to persist oauth family revocation: {err}");
                 }
             }
@@ -390,7 +396,12 @@ impl OAuthProvider {
             };
             if let Some(old_hash) = replace_old_hash {
                 match store
-                    .rotate_refresh_token(old_hash, persisted, now as i64)
+                    .rotate_refresh_token(
+                        old_hash,
+                        persisted,
+                        now as i64,
+                        (now + self.access_token_ttl_seconds) as i64,
+                    )
                     .await
                 {
                     Ok(true) => {}

@@ -540,6 +540,7 @@ impl Store {
         old_token_hash: &[u8],
         new_token: &PersistedRefreshToken,
         now_secs: u64,
+        min_revoke_exp: u64,
     ) -> Result<bool> {
         let mut tx = self.pool.begin().await?;
         let res = sqlx_core::query::query(
@@ -573,9 +574,10 @@ impl Store {
             Ok(true)
         } else {
             sqlx_core::query::query(
-                "UPDATE oauth_refresh_tokens SET revoked = TRUE WHERE family_id = $1",
+                "UPDATE oauth_refresh_tokens SET revoked = TRUE, exp = GREATEST(exp, $2) WHERE family_id = $1",
             )
             .bind(&new_token.family_id)
+            .bind(min_revoke_exp as i64)
             .execute(&mut *tx)
             .await?;
             tx.commit().await?;
@@ -583,11 +585,16 @@ impl Store {
         }
     }
 
-    pub async fn revoke_oauth_refresh_family(&self, family_id: &[u8]) -> Result<()> {
+    pub async fn revoke_oauth_refresh_family(
+        &self,
+        family_id: &[u8],
+        min_revoke_exp: u64,
+    ) -> Result<()> {
         sqlx_core::query::query(
-            "UPDATE oauth_refresh_tokens SET revoked = TRUE WHERE family_id = $1",
+            "UPDATE oauth_refresh_tokens SET revoked = TRUE, exp = GREATEST(exp, $2) WHERE family_id = $1",
         )
         .bind(family_id)
+        .bind(min_revoke_exp as i64)
         .execute(&self.pool)
         .await?;
         Ok(())
