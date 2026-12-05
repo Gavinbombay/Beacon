@@ -269,7 +269,7 @@ Skill: [cloudflare/security-audit-skill](https://github.com/cloudflare/security-
 
 ### Verified FF3 results
 
-The local static badges describe the audited FF3 commit above. Its recorded test matrix passed **199 tests, 0 failed**, including 45 database test executions. They are historical results for that commit; this repository has no continuous integration workflow. The later docs-only commit is checked separately and does not extend the source-audit claim to unreviewed code.
+The local static badges describe the audited FF3 commit above. Its recorded test matrix passed **199 tests, 0 failed**, including 45 database test executions. They are historical results for that commit, not results from the current [CI workflow](.github/workflows/ci.yml). Later changes and CI results do not extend the source-audit claim to unreviewed code.
 
 ## License
 
