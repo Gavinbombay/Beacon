@@ -1,0 +1,205 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build (for example, v0.2.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: macos-14
+            target: aarch64-apple-darwin
+          - os: macos-13
+            target: x86_64-apple-darwin
+    env:
+      RUSTUP_TOOLCHAIN: 1.98.1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install 1.98.1 --profile minimal
+          rustup target add "${{ matrix.target }}"
+
+      - name: Build release binary
+        run: cargo build --locked --profile dist --target "${{ matrix.target }}" --bin beacon
+
+      - name: Package archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          pkg="beacon-${{ matrix.target }}"
+          mkdir -p "dist/${pkg}"
+          cp "target/${{ matrix.target }}/dist/beacon" "dist/${pkg}/beacon"
+          cp LICENSE NOTICE README.md "dist/${pkg}/"
+          tar -cJf "dist/${pkg}.tar.xz" -C dist "${pkg}"
+          (cd dist && shasum -a 256 "${pkg}.tar.xz" > "${pkg}.tar.xz.sha256")
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: beacon-${{ matrix.target }}
+          path: |
+            dist/beacon-${{ matrix.target }}.tar.xz
+            dist/beacon-${{ matrix.target }}.tar.xz.sha256
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Assemble checksums and installer
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd artifacts
+          cat *.sha256 | sort > SHA256SUMS.txt
+          sed 's/^          //' <<'INSTALL' > beacon-installer.sh
+          #!/usr/bin/env sh
+          set -eu
+          REPO="Gavinbombay/Beacon"
+          TAG="${BEACON_VERSION:-latest}"
+          OS="$(uname -s)"
+          ARCH="$(uname -m)"
+          case "${OS}-${ARCH}" in
+            Linux-x86_64) TARGET="x86_64-unknown-linux-gnu" ;;
+            Linux-aarch64|Linux-arm64) TARGET="aarch64-unknown-linux-gnu" ;;
+            Darwin-arm64|Darwin-aarch64) TARGET="aarch64-apple-darwin" ;;
+            Darwin-x86_64) TARGET="x86_64-apple-darwin" ;;
+            *) echo "Unsupported platform: ${OS} ${ARCH}" >&2; exit 1 ;;
+          esac
+          ARCHIVE="beacon-${TARGET}.tar.xz"
+          if [ "${TAG}" = "latest" ]; then
+            URL="https://github.com/${REPO}/releases/latest/download/${ARCHIVE}"
+          else
+            URL="https://github.com/${REPO}/releases/download/${TAG}/${ARCHIVE}"
+          fi
+          TMPDIR="$(mktemp -d)"
+          trap 'rm -rf "${TMPDIR}"' EXIT
+          curl -fsSL "${URL}" -o "${TMPDIR}/${ARCHIVE}"
+          tar -xJf "${TMPDIR}/${ARCHIVE}" -C "${TMPDIR}"
+          DEST="${BEACON_INSTALL_DIR:-${HOME}/.local/bin}"
+          mkdir -p "${DEST}"
+          install -m 0755 "${TMPDIR}/beacon-${TARGET}/beacon" "${DEST}/beacon"
+          echo "Installed beacon to ${DEST}/beacon"
+          INSTALL
+          chmod +x beacon-installer.sh
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG_NAME}" >/dev/null 2>&1; then
+            gh release upload "${TAG_NAME}" artifacts/*.tar.xz artifacts/*.sha256 artifacts/SHA256SUMS.txt artifacts/beacon-installer.sh --clobber
+          else
+            gh release create "${TAG_NAME}" \
+              artifacts/*.tar.xz artifacts/*.sha256 artifacts/SHA256SUMS.txt artifacts/beacon-installer.sh \
+              --title "Beacon ${TAG_NAME}" \
+              --generate-notes
+          fi
+
+  homebrew:
+    name: Update Homebrew Tap
+    needs: publish
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Update Gavinbombay/homebrew-tap formula
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HOMEBREW_TAP_TOKEN}" ]; then
+            echo "HOMEBREW_TAP_TOKEN is not configured; skipping Homebrew tap update."
+            exit 0
+          fi
+          VERSION="${TAG_NAME#v}"
+          SHA_MAC_ARM="$(awk '{print $1}' artifacts/beacon-aarch64-apple-darwin.tar.xz.sha256)"
+          SHA_MAC_X64="$(awk '{print $1}' artifacts/beacon-x86_64-apple-darwin.tar.xz.sha256)"
+          SHA_LIN_ARM="$(awk '{print $1}' artifacts/beacon-aarch64-unknown-linux-gnu.tar.xz.sha256)"
+          SHA_LIN_X64="$(awk '{print $1}' artifacts/beacon-x86_64-unknown-linux-gnu.tar.xz.sha256)"
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/Gavinbombay/homebrew-tap.git" tap
+          mkdir -p tap/Formula
+          sed 's/^          //' <<FORMULA > tap/Formula/beacon.rb
+          class Beacon < Formula
+            desc "A Rust edge server where sites are database rows"
+            homepage "https://github.com/Gavinbombay/Beacon"
+            version "${VERSION}"
+            license "Apache-2.0"
+
+            on_macos do
+              if Hardware::CPU.arm?
+                url "https://github.com/Gavinbombay/Beacon/releases/download/${TAG_NAME}/beacon-aarch64-apple-darwin.tar.xz"
+                sha256 "${SHA_MAC_ARM}"
+              else
+                url "https://github.com/Gavinbombay/Beacon/releases/download/${TAG_NAME}/beacon-x86_64-apple-darwin.tar.xz"
+                sha256 "${SHA_MAC_X64}"
+              end
+            end
+
+            on_linux do
+              if Hardware::CPU.arm?
+                url "https://github.com/Gavinbombay/Beacon/releases/download/${TAG_NAME}/beacon-aarch64-unknown-linux-gnu.tar.xz"
+                sha256 "${SHA_LIN_ARM}"
+              else
+                url "https://github.com/Gavinbombay/Beacon/releases/download/${TAG_NAME}/beacon-x86_64-unknown-linux-gnu.tar.xz"
+                sha256 "${SHA_LIN_X64}"
+              end
+            end
+
+            def install
+              bin.install "beacon"
+            end
+
+            test do
+              assert_match "beacon", shell_output("#{bin}/beacon --help", 0)
+            end
+          end
+          FORMULA
+          cd tap
+          git config user.name "Gavinbombay"
+          git config user.email "221905318+Gavinbombay@users.noreply.github.com"
+          git add Formula/beacon.rb
+          if ! git diff --cached --quiet; then
+            git commit -m "beacon ${VERSION}"
+            git push origin HEAD
+          fi

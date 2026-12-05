@@ -1,0 +1,33 @@
+name: Benchmark Receipt
+description: Share reproducible edge proxy, TLS handshake, or routing benchmark results
+labels: ["benchmark"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Beacon version / commit
+      placeholder: "v0.2.0 or git commit SHA"
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: Hardware and OS
+      placeholder: "CPU, RAM, NIC, OS/kernel"
+    validations:
+      required: true
+  - type: textarea
+    id: workload
+    attributes:
+      label: Workload and command
+      description: Exact benchmark tool, concurrency, payload size, TLS/HTTP version, and route config.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: results
+    attributes:
+      label: Measured results
+      description: Throughput (req/s), p50/p95/p99 latency, memory footprint, and error rate.
+    validations:
+      required: true
