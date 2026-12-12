@@ -299,6 +299,7 @@ dependencies = [
  "futures-util",
  "hyper",
  "hyper-util",
+ "ipnet",
  "mime_guess",
  "percent-encoding",
  "rcgen",

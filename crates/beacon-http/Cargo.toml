@@ -5,6 +5,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+ipnet = { version = "2", features = ["serde"] }
 beacon-core = { path = "../beacon-core" }
 axum.workspace = true
 hyper.workspace = true

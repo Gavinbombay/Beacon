@@ -174,6 +174,10 @@ pub struct StoreConfig {
 pub struct ProxyConfig {
     #[serde(default)]
     pub trusted_proxies: Vec<ipnet::IpNet>,
+    /// Optional additional CIDRs treated as LAN peers for `exposure = "lan"` sites
+    /// (for example, `["100.64.0.0/10"]` for Tailscale overlay clients). Empty by default.
+    #[serde(default)]
+    pub lan_extra_cidrs: Vec<ipnet::IpNet>,
     #[serde(default)]
     pub preserve_forwarded_headers: bool,
     #[serde(default = "default_connect_timeout_ms")]
@@ -192,6 +196,7 @@ impl Default for ProxyConfig {
     fn default() -> Self {
         Self {
             trusted_proxies: Vec::new(),
+            lan_extra_cidrs: Vec::new(),
             preserve_forwarded_headers: false,
             connect_timeout_ms: default_connect_timeout_ms(),
             request_timeout_ms: default_request_timeout_ms(),

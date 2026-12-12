@@ -25,6 +25,12 @@ pub(crate) fn is_lan_ip(ip: IpAddr) -> bool {
     }
 }
 
+/// Return true if `ip` is a standard LAN IP or matches one of `extra_cidrs`.
+pub(crate) fn is_lan_ip_with_extras(ip: IpAddr, extra_cidrs: &[ipnet::IpNet]) -> bool {
+    let canonical = ip.to_canonical();
+    is_lan_ip(canonical) || extra_cidrs.iter().any(|net| net.contains(&canonical))
+}
+
 /// Return true if headers indicate the request arrived through a public ingress tunnel/edge.
 pub(crate) fn has_public_ingress_header(headers: &HeaderMap) -> bool {
     headers.contains_key("cf-ray")
@@ -64,7 +70,7 @@ pub(crate) fn check_lan_exposure(
         return Err(forbidden_response("Public ingress denied for LAN site"));
     }
     match effective_client_ip(headers, extensions, proxy) {
-        Some(ip) if is_lan_ip(ip) => Ok(()),
+        Some(ip) if is_lan_ip_with_extras(ip, &proxy.lan_extra_cidrs) => Ok(()),
         _ => Err(forbidden_response("LAN-only site")),
     }
 }
@@ -518,6 +524,42 @@ mod tests {
             let mut h = HeaderMap::new();
             h.insert(hdr, HeaderValue::from_static("1"));
             assert!(check_lan_exposure(&h, &lan_ext, &proxy).is_err(), "{hdr}");
+        }
+    }
+
+    #[test]
+    fn lan_extra_cidrs_is_opt_in_and_preserves_public_header_fail_closed() {
+        let headers = HeaderMap::new();
+        let mut ts_ext = Extensions::new();
+        ts_ext.insert(ConnectInfo(SocketAddr::from(([100, 87, 116, 46], 54321))));
+
+        // Default ProxyConfig (no lan_extra_cidrs) fails closed on 100.64.0.0/10
+        let default_proxy: ProxyConfig = serde_json::from_str("{}").unwrap();
+        assert!(default_proxy.lan_extra_cidrs.is_empty());
+        assert!(check_lan_exposure(&headers, &ts_ext, &default_proxy).is_err());
+
+        // Opt-in lan_extra_cidrs allows configured overlay CIDR (IPv4 and IPv4-mapped IPv6)
+        let ts_proxy: ProxyConfig =
+            serde_json::from_str(r#"{"lan_extra_cidrs":["100.64.0.0/10"]}"#).unwrap();
+        assert!(check_lan_exposure(&headers, &ts_ext, &ts_proxy).is_ok());
+
+        let mut ts_mapped_ext = Extensions::new();
+        ts_mapped_ext.insert(ConnectInfo(SocketAddr::new(
+            IpAddr::V6(std::net::Ipv4Addr::new(100, 111, 102, 98).to_ipv6_mapped()),
+            54321,
+        )));
+        assert!(check_lan_exposure(&headers, &ts_mapped_ext, &ts_proxy).is_ok());
+
+        // Public IPs remain denied even with lan_extra_cidrs enabled
+        let mut pub_ext = Extensions::new();
+        pub_ext.insert(ConnectInfo(SocketAddr::from(([203, 0, 113, 1], 54321))));
+        assert!(check_lan_exposure(&headers, &pub_ext, &ts_proxy).is_err());
+
+        // Public ingress headers remain denied even from an allowed overlay peer
+        for hdr in ["cf-ray", "cf-connecting-ip", "x-beacon-public-ingress"] {
+            let mut h = HeaderMap::new();
+            h.insert(hdr, HeaderValue::from_static("1"));
+            assert!(check_lan_exposure(&h, &ts_ext, &ts_proxy).is_err(), "{hdr}");
         }
     }
 
